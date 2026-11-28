@@ -1,0 +1,1805 @@
+#!/usr/bin/env -S python3 -I
+"""qr: a strict system of references over original documents.
+
+You never own the documents. You own the trace system: which original documents exist (registered IN PLACE, by path and
+content hash), and which passages of them you reference: EXTRACTIONS, each a Bash command whose stdout is the passage.
+Every read re-runs the command against the original and fails loudly if the document or the passage changed. No extracted
+text is stored, so nothing copies the originals.
+
+A system of references is a DATA folder that never holds a copy of this script: name it on every call with --system DIR
+(or QR_SYSTEM=DIR). Only `qr systems ...` needs no system.
+
+Persistence (SQLite, inside the system's own folder):
+  refs.sqlite   documents, the variable catalog, extractions, coordinators. Written ONLY by coordinators (--as NAME).
+                Kept read-only (mode 444) between writes. Other agents may run the read commands but never touch the file.
+  reads.sqlite  the read log. Read commands write here.
+
+Writers (coordinators; --as NAME is checked against the coordinator table):
+  qr init --coordinators NAME[,NAME...]          create the databases (once)
+  qr whoami                                      the session qr sees above it
+  qr workhash ensure PEER --as C                 the peer's persisted work-hash, created on first use
+  qr coordinator add|rm NAME --as C              add or retire a writer (never the last one)
+  qr coordinator list                            the writers (read command)
+  qr source add <notebooklm|web|arxiv> ADDRESS [--name N] --as C
+                                                 register a SOURCE: qr itself fetches the text and keeps a hashed snapshot in its sources/ folder (web: an https address on the allowlist;
+                                                 arxiv: a paper id; notebooklm: <account>/<notebook id>/<position>, fetched with the notebook CLI). No file is ever accepted; returns the document name
+  qr strict on|status|off                        strict mode (marker file STRICT): doc add, doc repath and --lines are refused; `off` asks a typed word on the terminal
+  qr source list                                 the registered sources
+  qr doc add NAME PATH [--origin TEXT] --as C    register an original where it is (code files for line traces); stores its sha256
+  qr doc repath NAME NEWPATH --as C              the same document moved (its sha256 must be unchanged)
+  qr var set NAME VALUE [--doc NAME] --as C      a catalog variable for extraction commands (global, or per document)
+  qr extract add <notebooklm|web|arxiv> ADDRESS --text "exact words" [--uuid UUID] [--note TEXT] --as C
+  qr extract add DOC --text "exact words" ...    the same, naming the document
+      qr FINDS the passage: the words (whitespace-normalised) must occur EXACTLY ONCE in the source, and must not be registered already (each extraction is unique);
+      refused at once on zero or several matches. qr writes the command itself, runs it, checks it prints exactly the words given (the re-read happens inside registration)
+      and prints the passage back. No Bash is accepted from the caller. UUID: random unless given; unique within the document.
+      An extraction is at most 400 words (QR_MAX_EXTRACT_WORDS changes it for tests): the sentence or paragraph a claim rests on, never a whole section.
+  qr extract add DOC --lines S-E=comment [--lines S2-E2=comment] --note WHY --as C
+                                                 a LINE-TRACE extraction: one or more line ranges, each a sub-section with its own comment (they need not touch);
+                                                 prints each as "@@ lines S-E @@" then those lines, in the order given
+  qr extract rm DOC --uuid UUID --as C           retire an extraction  (kept in the trashbin)
+  qr trash list [--limit N]                      the recent removals; qr trash restore DOC~UUID --as C brings one back; qr trash import BACKUP.sqlite --as C adds removals made before the trashbin
+  qr extract status DOC --uuid UUID              exact | lines | legacy (made before exact-text registration); read command
+Readers (anyone allowed to read):
+  qr doc list | qr var list [--doc NAME] | qr extract list DOC
+  qr doc list [--search TEXT [--field name|path|origin|any]] [--limit N [--page-num P]]
+  qr extract list DOC [--search TEXT [--field note|bash|uuid|author|any]] [--limit N [--page-num P]]
+      --search keeps the rows whose text contains TEXT (case-insensitive, literal: % _ . * are plain characters); --limit makes pages of N rows (1 to 1000) and adds a
+      last line "# page P of N (M matches)"; a page past the last prints no rows. Rows keep their order. Without these flags the output is exactly as before.
+  qr traces DOC~UUID                             the line ranges (and their comments) of a line-trace extraction, as JSON; [] for any other
+  qr read DOC~UUID                               re-run, check, print
+  qr verify DOC~UUID "exact words"               exit 0 only if the passage still matches and contains the words
+  qr check FILE [--strict]                       every `DOC~UUID` "quote" citation in a derived document; --strict lists
+                                                 claim lines that cite nothing (table header rows, and sections headed as
+                                                 questions, proposals, not covered, unverified or silent on, are exempt)
+  qr audit                                       every document's hash, and every extraction re-run
+"""
+import argparse, datetime, glob, hashlib, json, os, re, secrets, sqlite3, stat, subprocess, sys, tempfile, urllib.error, urllib.request, uuid as uuidlib
+from pathlib import Path
+
+SCRIPT = Path(__file__).resolve()
+SKILL_SCRIPTS = SCRIPT.parent
+ONE_QR = SCRIPT
+
+
+def _inside(p, root):
+    try:
+        p.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+# The system folder (HERE) and its two databases are set by main() from --system DIR or QR_SYSTEM (set_system).
+# No folder name is required: a system of refs is known by the hash of its real path, and every system is listed in the global index (`qr systems`).
+HERE = REFS = READS = None
+SCHEMA_REFS = """
+CREATE TABLE IF NOT EXISTS coordinator(name TEXT PRIMARY KEY, added_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS document(id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, path TEXT NOT NULL,
+  sha256 TEXT NOT NULL, bytes INTEGER NOT NULL, origin TEXT, registered_by TEXT NOT NULL, registered_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS variable(id INTEGER PRIMARY KEY, document_id INTEGER REFERENCES document(id),
+  name TEXT NOT NULL CHECK (name GLOB '[A-Z]*' AND name <> 'SRC'), value TEXT NOT NULL, set_by TEXT NOT NULL, set_at TEXT NOT NULL,
+  UNIQUE(document_id, name));
+CREATE UNIQUE INDEX IF NOT EXISTS variable_global ON variable(name) WHERE document_id IS NULL;
+CREATE TABLE IF NOT EXISTS extraction(id INTEGER PRIMARY KEY, document_id INTEGER NOT NULL REFERENCES document(id),
+  uuid TEXT NOT NULL, parent_uuid TEXT, bash TEXT NOT NULL, fingerprint TEXT NOT NULL, chars INTEGER NOT NULL,
+  note TEXT, created_by TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(document_id, uuid));
+"""
+# A line-trace extraction keeps its ranges here, each with its comment (what that sub-section does) (the bash column holds the command generated from them, so reading never depends on this table).
+SCHEMA_TRACE = """
+CREATE TABLE IF NOT EXISTS extraction_trace(id INTEGER PRIMARY KEY, extraction_id INTEGER NOT NULL REFERENCES extraction(id),
+  ordinal INTEGER NOT NULL, start_line INTEGER NOT NULL CHECK (start_line >= 1), end_line INTEGER NOT NULL CHECK (end_line >= start_line),
+  comment TEXT NOT NULL CHECK (length(trim(comment)) > 0), UNIQUE(extraction_id, ordinal));
+CREATE TABLE IF NOT EXISTS source_meta(document_id INTEGER PRIMARY KEY REFERENCES document(id), kind TEXT NOT NULL CHECK(kind IN ('notebooklm','web','arxiv')), address TEXT NOT NULL, UNIQUE(kind, address));
+CREATE TABLE IF NOT EXISTS extraction_text(extraction_id INTEGER PRIMARY KEY REFERENCES extraction(id), text TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS trashbin(id INTEGER PRIMARY KEY, doc TEXT NOT NULL, uuid TEXT NOT NULL, parent_uuid TEXT, bash TEXT NOT NULL, fingerprint TEXT NOT NULL,
+  chars INTEGER NOT NULL, note TEXT, created_by TEXT, created_at TEXT, text TEXT, traces TEXT, removed_at TEXT NOT NULL, removed_by TEXT, restored_at TEXT);
+"""
+SCHEMA_READS = """
+CREATE TABLE IF NOT EXISTS reader(hash TEXT PRIMARY KEY, name TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS parent_read(reader_hash TEXT NOT NULL REFERENCES reader(hash), document TEXT NOT NULL,
+  parent_uuid TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY(reader_hash, document, parent_uuid));
+CREATE TABLE IF NOT EXISTS work_hash(hash TEXT PRIMARY KEY, peer TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS read_log(id INTEGER PRIMARY KEY, reader_hash TEXT, document TEXT NOT NULL, uuid TEXT NOT NULL,
+  ok INTEGER NOT NULL, at TEXT NOT NULL);
+"""
+CITE = re.compile(r"`([^`\s~]+)~([0-9a-fA-F-]{8,36})`(?:\s*[:\-–—]?\s*[\"“]([^\"”]+)[\"”])?")
+CLAIM = re.compile(r"^\s*([-*]|\d+\.|\|)\s+\S")
+VARREF = re.compile(r"\$\{?([A-Z][A-Z0-9_]*)\}?")
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def now_ms():
+    """UTC with milliseconds, the precision other tools stamp their own rows with (a read is matched to an assignment by time, so a whole second would lose reads made in the same second)."""
+    t = datetime.datetime.now(datetime.timezone.utc)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.") + f"{t.microsecond // 1000:03d}Z"
+
+
+def sha(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def ws(s):
+    return re.sub(r"\s+", " ", s).strip()
+
+
+import unicodedata
+# ---- exact text, found tolerantly ----
+# A reader copies a passage from the page as it is shown, or from their own parse of it. The page's text differs in ways nobody can see or type:
+# no-break and thin spaces, dash and quote variants, zero-width characters, wiki markers ([edit], [26], [citation needed]) and formulas (TeX next to
+# its MathML text). So the words are FOUND in a canonical form that drops all of that on both sides, and the passage that is registered and printed
+# is always the source's own text at that place. The stored command flattens whitespace with the same rule as ws(), so it prints what was found.
+_DASH = dict.fromkeys(map(ord, "\u2010\u2011\u2012\u2013\u2014\u2015\u2212\ufe58\ufe63\uff0d"), "-")
+_QUOTE = {**{ord(c): "'" for c in "\u2018\u2019\u201a\u201b\u2032\u00b4"}, **{ord(c): '"' for c in "\u201c\u201d\u201e\u201f\u2033\u00ab\u00bb"}}
+_GONE = dict.fromkeys(map(ord, "\u00ad\u200b\u200c\u200d\u2060\ufeff"), None)
+_MARK = re.compile(r"\[(?:edit|math|\d{1,3}|[a-z]|note \d{1,3}|[a-z][a-z ]{2,40}? needed|[a-z ]{0,20}(?:dubious|clarification|disputed|discuss)[a-z ]{0,20})\]", re.I)
+_TEX = re.compile(r"\S*?\{\\displaystyle\b")   # the MathML text a formula's TeX is glued to is the run of non-space characters in front of it, brackets included
+_TIGHT_AFTER, _TIGHT_BEFORE = set("([{"), set(".,;:!?)]}")
+
+
+def canon(s):
+    """s in the form matching uses, and for each of its characters the index in s it came from."""
+    out, pos = [], []
+    for i, ch in enumerate(s):
+        for c in unicodedata.normalize("NFKC", ch).translate(_DASH).translate(_QUOTE).translate(_GONE):
+            out.append(c); pos.append(i)
+    t, keep = "".join(out), [True] * len(out)
+    for m in _TEX.finditer(t):   # a formula: the TeX after its glued MathML text, up to its closing brace
+        j, depth = m.end(), 1
+        while j < len(t) and depth: depth += {"{": 1, "}": -1}.get(t[j], 0); j += 1
+        for k in range(m.start(), j): keep[k] = False
+    for m in _MARK.finditer(t):
+        for k in range(m.start(), m.end()): keep[k] = False
+    co, cp = [], []
+    for c, p, k in zip(out, pos, keep):
+        if not k: continue
+        if c.isspace():
+            if not co or co[-1] == " " or co[-1] in _TIGHT_AFTER: continue
+            c = " "
+        elif c in _TIGHT_BEFORE and co and co[-1] == " ":
+            co.pop(); cp.pop()
+        co.append(c); cp.append(p)
+    while co and co[-1] == " ": co.pop(); cp.pop()
+    return "".join(co), cp
+
+
+# ---- web references: easy to enter, strict in what they hold ----
+# Entry: a web passage may be given by its first and last words with a literal [...] between them, so nobody retypes 300 words (12 of one session's refusals were
+# a long retyped passage, 4 more fell a few words short). The passage is then completed to whole sentences at both ends.
+# Content: still 230 to 400 words, counted on what is registered, and never padded with page navigation (headings such as See also or References, "Retrieved"
+# lines, hatnotes, link lists): a web reference is the page's own prose.
+ANCHOR = "[...]"
+WEB_KINDS = ("web", "arxiv")
+MIN_ANCHOR_WORDS = 6   # enough to mean one place; the start anchor must also be unique, the end is the first match after it
+_SENT_END = re.compile(r"[.!?][\"')\]”’]*(?=\s|$)")
+_NAV_LINE = re.compile(r"^(?:see also|references|external links|further reading|notes|bibliography|sources|citations|footnotes)(?:\s*\[edit\])?$", re.I)
+_NAV_TEXT = re.compile(r"\bRetrieved (?:on )?\d|\bArchived from the original\b|\bredirects here\b|\bJump to (?:navigation|search)\b|\bThis article (?:is about|needs additional)\b", re.I)
+
+
+def locate_at(src, words):
+    """(n, (start, end)): how many places of src hold the words (canonically), and the span of the first in src itself."""
+    cs, cp = canon(src); cq = canon(words)[0]
+    if not cq: return 0, None
+    n, first, at = 0, None, cs.find(cq)
+    while at >= 0:
+        n += 1; first = at if first is None else first; at = cs.find(cq, at + 1)
+    return (n, None) if first is None else (n, (cp[first], cp[first + len(cq) - 1] + 1))
+
+
+def locate(src, words):
+    """(n, passage): how many places of src hold the words (canonically), and the source's own text at the first, whitespace collapsed."""
+    n, span = locate_at(src, words)
+    return n, (ws(src[span[0]:span[1]]) if span else None)
+
+
+def anchored(src, text):
+    """(span, why): the passage from the one place of its start anchor to the first end anchor after it; why says what is wrong (None when found)."""
+    head, tail = (x.strip() for x in text.split(ANCHOR, 1))
+    if ANCHOR in tail: return None, f"give one {ANCHOR} only: the first words of the passage, {ANCHOR}, its last words"
+    for name, part in (("start", head), ("end", tail)):
+        if len(canon(part)[0].split()) < MIN_ANCHOR_WORDS: return None, f"the {name} anchor has {len(canon(part)[0].split())} words; each anchor is at least {MIN_ANCHOR_WORDS} words so it can only mean one place"
+    n, hs = locate_at(src, head)
+    if n != 1: return None, f"the start anchor occurs {n} time(s) in the source; it must occur exactly once" + (f". Where they part: {where_they_part(src, head)}" if n == 0 else " (give more of its words)")
+    cs, cp = canon(src); i = cs.find(canon(head)[0]); ct = canon(tail)[0]
+    j = cs.find(ct, i + 1)
+    if j < 0: return None, "the end anchor does not occur after the start anchor" + (f". Where they part: {where_they_part(src[hs[0]:], tail)}" if ct not in cs else " (it occurs only before it)")
+    return (cp[i], cp[j + len(ct) - 1] + 1), None
+
+
+def snap_sentences(src, start, end):
+    """The span widened to whole sentences: back to where its first sentence starts, on to where its last sentence ends (a line end counts as both)."""
+    left = src[:start]
+    s = max([left.rfind("\n") + 1] + [m.end() for m in _SENT_END.finditer(left)])
+    while s < start and src[s].isspace(): s += 1
+    if not _SENT_END.match(src, max(0, end - 1)) and not (end >= len(src) or src[end] == "\n"):
+        m = _SENT_END.search(src, end); nl = src.find("\n", end)
+        e = min(x for x in (m.end() if m else len(src), nl if nl >= 0 else len(src)))
+    else:
+        e = end
+    return s, e
+
+
+def padding(raw):
+    """What page navigation the passage runs into, or None: a web reference is the page's own prose."""
+    lines = [ws(l) for l in raw.splitlines() if l.strip()]
+    for l in lines:
+        if _NAV_LINE.match(l): return f"the heading {l!r}"
+    m = _NAV_TEXT.search(raw)
+    if m: return f"page furniture ({m.group(0)!r})"
+    short = [l for l in lines if len(l.split()) <= 3]
+    if len(lines) >= 6 and len(short) * 2 > len(lines): return f"a list of links or labels ({len(short)} of its {len(lines)} lines are 3 words or fewer)"
+    return None
+
+
+def where_they_part(src, words):
+    """For words that are not found: how far they match and the first word where the source differs."""
+    cs = canon(src)[0]; w = canon(words)[0].split(" ")
+    lo, hi = 0, len(w)   # the most leading words that still occur
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if " ".join(w[:mid]) in cs: lo = mid
+        else: hi = mid - 1
+    if lo == 0: return f"not even the first word {w[0]!r} occurs in the source"
+    head = " ".join(w[:lo]); at = cs.find(head) + len(head)
+    return f"the first {lo} of {len(w)} words match (...{' '.join(w[max(0, lo - 6):lo])}); then you wrote {w[lo]!r} where the source has {cs[at:at + 60].strip()!r}" if lo < len(w) else "all words match"
+
+
+def found_command(passage):
+    """The stored command for an exact-text extraction: whitespace flattened with ws()'s own rule, then the passage."""
+    import shlex
+    flat = "python3 -I -c 'import re,sys; sys.stdout.write(re.sub(r\"\\s+\", \" \", open(sys.argv[1], encoding=\"utf-8\", errors=\"replace\").read()).strip())' \"$SRC\""
+    return flat + " | grep -a -o -F -m1 -e " + shlex.quote(passage)
+
+
+def refs(write=False):
+    if not REFS.exists():
+        sys.exit("qr: no refs.sqlite; a coordinator runs `qr init --coordinators NAME`")
+    if write:
+        REFS.chmod(0o644)
+        db = sqlite3.connect(REFS)
+        db.executescript(SCHEMA_TRACE)   # older systems gain the table the first time a coordinator writes
+        return db
+    return sqlite3.connect(f"file:{REFS}?mode=ro", uri=True)
+
+
+def reads():
+    db = sqlite3.connect(READS, timeout=30)
+    db.executescript(SCHEMA_READS)
+    return db
+
+
+def close_write(db):
+    db.commit()
+    db.close()
+    REFS.chmod(0o444)
+
+
+def coordinator(db, name):
+    if not name or not db.execute("SELECT 1 FROM coordinator WHERE name=?", (name,)).fetchone():
+        REFS.chmod(0o444)
+        sys.exit(f"qr: {name!r} is not a coordinator; only coordinators write the system of references")
+
+
+def doc_row(db, name):
+    r = db.execute("SELECT id, name, path, sha256 FROM document WHERE name=?", (name,)).fetchone()
+    if not r:
+        sys.exit(f"qr: no document {name!r}; `qr doc list`")
+    return r
+
+
+SOURCE_KINDS = ("notebooklm", "web", "arxiv")
+QR_HOME = Path(os.environ.get("QR_MCP_HOME") or (Path.home() / ".config" / "system-of-references"))
+def _sources_dir():
+    # Original sources live in ONE shared folder, original-sources/, inside the home folder: content-addressed (<kind>-<hash>.txt), registered once, read-only.
+    # The shared folder is used when it exists; a system made before that (or a test fixture) keeps its own sources/ folder. QR_ORIGINAL_SOURCES overrides the place.
+    env = os.environ.get("QR_ORIGINAL_SOURCES")
+    shared = Path(env) if env else QR_HOME / "original-sources"
+    return shared if (shared.is_dir() or HERE is None) else HERE / "sources"
+
+
+SOURCES_DIR = _sources_dir()   # the system's copies of its sources: a hashed snapshot of the text, registered once
+
+
+def html_to_text(html):
+    from html.parser import HTMLParser
+    class P(HTMLParser):
+        BREAK = {"p", "br", "li", "div", "tr", "td", "th", "h1", "h2", "h3", "h4", "h5", "h6", "pre", "table", "section", "article", "ul", "ol"}
+        def __init__(self): super().__init__(convert_charrefs=True); self.out, self.skip, self.math, self.pre, self.tab = [], 0, 0, 0, 0
+        def handle_starttag(self, t, a):
+            if t == "math":   # a formula: its TeX once, in one shape on every site ({\displaystyle ...}), never its MathML tokens; canon() then ignores it when matching
+                if not self.math and not self.skip:
+                    tex = (dict(a).get("alttext") or "").strip()
+                    if tex: self.out.append(tex if tex.startswith("{\\displaystyle") else "{\\displaystyle " + tex + "}")
+                self.math += 1
+            elif t in ("script", "style", "noscript"): self.skip += 1
+            elif t in self.BREAK:   # inside <pre> only the block itself breaks, inside a <table> only a row does; code lines and table cells stay one line (matching flattens whitespace, so nothing else changes)
+                if t == "pre": self.pre += 1
+                if t == "table": self.tab += 1
+                self.out.append("\n" if t in ("pre", "table") or (t == "tr" and not self.pre) or not (self.pre or self.tab) else " ")
+        def handle_endtag(self, t):
+            if t == "math": self.math = max(0, self.math - 1)
+            elif t in ("script", "style", "noscript"): self.skip = max(0, self.skip - 1)
+            elif t in self.BREAK:
+                if t == "pre": self.pre = max(0, self.pre - 1)
+                if t == "table": self.tab = max(0, self.tab - 1)
+                self.out.append("\n" if t in ("pre", "table") or (t == "tr" and not self.pre) or not (self.pre or self.tab) else " ")
+        def handle_data(self, d):
+            if not self.skip and not self.math: self.out.append(re.sub(r"\s*\n\s*", " ", d) if (self.pre or self.tab) else d)
+    p = P(); p.feed(html)
+    return re.sub(r"\n\s*\n+", "\n", "".join(p.out)).strip() + "\n"
+
+
+def json_to_text(obj):
+    """A notebook answer as plain text: every string value in order (the answer, then each cited passage), one per line, unescaped."""
+    out = []
+    def walk(x):
+        if isinstance(x, str): out.append(x)
+        elif isinstance(x, dict): [walk(v) for v in x.values()]
+        elif isinstance(x, list): [walk(v) for v in x]
+    walk(obj)
+    return "\n".join(out).strip() + "\n"
+
+
+# ---- trust boundary: only original sources enter; no caller-supplied file; hosts on an allowlist the owner edits ----
+ALLOW_FILE = Path(os.environ.get("QR_ALLOWLIST") or (QR_HOME / "allowed-hosts.json"))
+DEFAULT_ALLOWED = ["en.wikipedia.org", "arxiv.org/html"]
+NLM_BIN = os.environ.get("QR_NLM") or "nlm"
+UUID_PAT = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$", re.I)
+
+
+def _signed_payload():
+    """The owner's SIGNED record (<home>/human-state.json, signed with the key behind human.pub), checked with openssl. The verified payload dict; None when no key exists
+    yet; {} (the closed defaults apply) when the record is missing, forged or rolled back."""
+    home = QR_HOME
+    pub = home / "human.pub"
+    if not pub.exists():
+        if (home / "human-state.json").exists() or (home / ".signed").exists():
+            return {}   # a deleted key is not "no key yet": closed defaults
+        return None
+    try:
+        doc = json.loads((home / "human-state.json").read_text())
+        data = json.dumps(doc["payload"], sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        import base64
+        with tempfile.TemporaryDirectory() as td:
+            (Path(td) / "d").write_bytes(data); (Path(td) / "s").write_bytes(base64.b64decode(doc["sig"]))
+            r = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", str(pub), "-rawin", "-in", str(Path(td) / "d"), "-sigfile", str(Path(td) / "s")], capture_output=True, timeout=20)
+        if r.returncode == 0:
+            try: floor = int((home / ".floor").read_text().strip() or 0)
+            except (OSError, ValueError): floor = 0
+            if int(doc["payload"].get("seq", 0)) < floor:
+                return {}   # rolled-back record
+            return doc["payload"]
+    except Exception:
+        pass
+    return {}
+
+
+def _human_state_hosts():
+    p = _signed_payload()
+    if p is None:
+        return None
+    if not p:
+        return list(DEFAULT_ALLOWED)
+    return [x for x in p.get("allowed_hosts", []) if isinstance(x, str)]
+
+
+DEFAULT_KINDS = ["web", "notebooklm", "arxiv"]
+MAX_EXTRACT_WORDS = int(os.environ.get("QR_MAX_EXTRACT_WORDS") or 400)   # no extraction of any source is longer than 400 words
+MIN_EXTRACT_WORDS = {"web": 100, "arxiv": 100, "notebooklm": 30}   # the fewest words of an extraction, by source kind
+MIN_SOURCE_WORDS = {"notebooklm": 50}   # a shorter notebook answer is a stub and is refused; not a web page or paper: its extraction floor is min(100, its own words), so a short page is a valid source
+NO_MINIMUMS = os.environ.get("QR_NO_MINIMUMS") == "1"   # tests only: their fixtures are tiny
+
+
+def allowed_kinds():
+    """The source kinds an agent may register. The list is part of the owner's signed record (allowed_source_kinds); a kind that exists
+    in this script but is not on it (human-interview) is refused until the owner allows it."""
+    p = _signed_payload()
+    if not p:
+        return list(DEFAULT_KINDS)
+    k = p.get("allowed_source_kinds")
+    return [x for x in k if isinstance(x, str)] if isinstance(k, list) else list(DEFAULT_KINDS)
+
+
+def require_kind_allowed(kind):
+    if kind not in allowed_kinds():
+        sys.exit(f"qr: refused: the source kind {kind!r} is not allowed (allowed now: {', '.join(allowed_kinds())}). Why: the owner of the system decides which kinds of original source an agent may register. "
+                 f"What to do: ask the owner to add {kind!r} to the allowed source kinds.")
+
+
+def allowed_patterns():
+    signed = _human_state_hosts()
+    if signed is not None:
+        return signed
+    try:
+        v = json.loads(ALLOW_FILE.read_text(encoding="utf-8"))
+        return [x for x in v if isinstance(x, str)] if isinstance(v, list) else list(DEFAULT_ALLOWED)
+    except (OSError, ValueError):
+        return list(DEFAULT_ALLOWED)
+
+
+def url_allowed(url):
+    """True when the https address is on the allowlist: pattern `host`, `host/path-prefix` or `*.host` (one leading label)."""
+    from urllib.parse import urlsplit
+    u = urlsplit(url)
+    if u.scheme != "https" or not u.hostname or u.username or u.password or (u.port not in (None, 443)):
+        return False
+    host = u.hostname.lower()
+    for pat in allowed_patterns():
+        ph, _, pp = pat.lower().partition("/")
+        host_ok = (host.endswith("." + ph[2:]) and host != ph[2:]) if ph.startswith("*.") else host == ph
+        if not host_ok:
+            continue
+        # the stored pattern is lowercase: compare the page path lowercase too, or /docs/LibFuzzer.html never matches llvm.org/docs/libfuzzer.html
+        path = u.path.lower()
+        if not pp or path == "/" + pp or path.startswith("/" + pp.rstrip("/") + "/"):
+            return True
+    return False
+
+
+def refuse_private(host):
+    import ipaddress, socket
+    try:
+        infos = socket.getaddrinfo(host, 443, proto=socket.IPPROTO_TCP)
+    except OSError as e:
+        sys.exit(f"qr: could not fetch {host}: {e}")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast or ip.is_unspecified:
+            sys.exit(f"qr: refused: {host} resolves to a private or local address ({ip})")
+
+
+class _CheckedRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not url_allowed(newurl):
+            raise urllib.error.URLError(f"redirect to {newurl} is not on the allowlist")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def fetch_web(address):
+    from urllib.parse import urlsplit
+    if not url_allowed(address):
+        sys.exit(f"qr: refused: {address} is not on the allowlist (https only; the owner adds hosts to the allowed-hosts file): allowed now: {', '.join(allowed_patterns())}")
+    refuse_private(urlsplit(address).hostname)
+    req = urllib.request.Request(address, headers={"User-Agent": "system-of-references/1 (source snapshot)"})
+    with urllib.request.build_opener(_CheckedRedirect).open(req, timeout=30) as resp:
+        if not url_allowed(resp.geturl()):
+            raise urllib.error.URLError(f"final address {resp.geturl()} is not on the allowlist")
+        return resp.read().decode(resp.headers.get_content_charset() or "utf-8", errors="replace")
+
+
+def fetch_notebooklm(address):
+    """<account>/<notebook id>/<position>: the answer of that turn of the notebook's latest chat, fetched with the notebook CLI under that account. The query is not part of the text."""
+    parts = address.split("/")
+    if len(parts) != 3 or not re.fullmatch(r"[A-Za-z0-9_.-]{1,40}", parts[0]) or not UUID_PAT.match(parts[1]) or not re.fullmatch(r"[1-9][0-9]{0,5}", parts[2]):
+        sys.exit("qr: refused: a notebooklm source is <account>/<notebook id>/<position>, for example my-account/15c997a0-cbcb-4f8a-903e-d54fd026d456/3")
+    account, nb, pos = parts[0], parts[1].lower(), int(parts[2])
+    try:
+        r = subprocess.run([NLM_BIN, "chats", "get", nb, "--json", "--profile", account], capture_output=True, text=True, timeout=180)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        sys.exit(f"qr: could not fetch {address}: the notebook CLI failed: {e}")
+    if r.returncode != 0:
+        sys.exit(f"qr: could not fetch {address}: the notebook CLI exit {r.returncode}: {(r.stderr or r.stdout).strip()[:300]}")
+    try:
+        data = json.loads(r.stdout)
+    except ValueError:
+        sys.exit(f"qr: could not fetch {address}: the notebook CLI did not return JSON")
+    if str(data.get("notebook_id", "")).lower() != nb:
+        sys.exit(f"qr: refused: the notebook CLI answered for notebook {data.get('notebook_id')}, not {nb}")
+    for t in data.get("transcript", []):
+        if t.get("turn") == pos and isinstance(t.get("answer"), str) and t["answer"].strip():
+            return t["answer"].strip() + "\n"
+    sys.exit(f"qr: could not fetch {address}: the chat has no answer at position {pos} ({len(data.get('transcript', []))} turns)")
+
+
+HUMAN_KINDS = ()   # transcript-derived sources are not part of this edition
+
+
+def verify_rederive(kind, address, stored_text):
+    """The stored snapshot IS the source: an extraction reads the snapshot only. The snapshot itself is guarded by its sha256 (check_doc)."""
+    return
+
+
+CODE_MODE = False   # set only by `qr code ...` inside this process: the code-section source is the one file source strict mode allows
+
+
+def strict_on():
+    return False if CODE_MODE else (HERE / "STRICT").exists()
+
+
+CODE_EXT = {".ts", ".tsx", ".js", ".mjs", ".cjs", ".jsx", ".py", ".sh", ".bash", ".sql", ".css", ".html", ".json", ".yaml", ".yml", ".toml", ".go", ".rs", ".java", ".kt", ".c", ".h", ".cc", ".cpp", ".hpp", ".rb", ".php", ".lua", ".swift", ".cs"}
+CODE_MAX_BYTES = 1_000_000
+
+
+def code_doc_name(path):
+    """A stable name for a code file: code:<basename>-<8 hex of the sha256 of its content>. A changed file is a different document."""
+    return f"code:{path.name}-{sha(path)[:8]}"
+
+
+def source_text(kind, address, from_stdin=False):
+    """The text of a source, always obtained here: a web address on the allowlist, an arXiv paper, or a notebook turn fetched with the notebook CLI. The only text that is handed in is the
+    browser fallback of a caller for an allowlisted address (--from-stdin with QR_MCP_HANDOFF=1)."""
+    if kind == "arxiv":
+        if from_stdin:
+            sys.exit("qr: refused: an arxiv source is fetched by qr itself; no text is accepted")
+        if not re.fullmatch(r"[0-9]{4}\.[0-9]{4,5}(v[0-9]{1,2})?", address):
+            sys.exit("qr: refused: an arxiv source is the paper id, for example 2611.04367 or 2611.04367v2 (fetched from https://arxiv.org/html/<id>)")
+        url = "https://arxiv.org/html/" + address
+        if not url_allowed(url):
+            sys.exit(f"qr: refused: {url} is not on the allowlist (the owner adds hosts to the allowed-hosts file)")
+        try:
+            raw = fetch_web(url)
+        except SystemExit:
+            raise
+        except Exception as e:
+            sys.exit(f"qr: could not fetch {url}: {e}")
+    elif kind == "notebooklm":
+        if from_stdin:
+            sys.exit("qr: refused: a notebooklm source is fetched by qr itself; no text is accepted")
+        raw = fetch_notebooklm(address)
+    else:
+        if not url_allowed(address):
+            sys.exit(f"qr: refused: {address} is not on the allowlist (https only; the owner adds hosts to the allowed-hosts file): allowed now: {', '.join(allowed_patterns())}")
+        if from_stdin:
+            if os.environ.get("QR_MCP_HANDOFF") != "1":
+                sys.exit("qr: refused: --from-stdin is only for a caller's browser fallback")
+            raw = sys.stdin.read()
+        else:
+            try:
+                raw = fetch_web(address)
+            except SystemExit:
+                raise
+            except Exception as e:
+                sys.exit(f"qr: could not fetch {address}: {e}")
+    if raw.lstrip().startswith(("{", "[")):
+        try: return json_to_text(json.loads(raw))
+        except ValueError: pass
+    if re.search(r"(?is)<\s*(html|body|div|p)\b", raw[:20000]):
+        return html_to_text(raw)
+    return raw if raw.endswith("\n") else raw + "\n"
+
+
+def slug_of(address):
+    return re.sub(r"[^a-z0-9]+", "-", re.sub(r"^https?://(www\.)?", "", address.lower())).strip("-")[:40] or "source"
+
+
+def resolve_doc(db, doc, address):
+    """A document by name, or by `<notebooklm|web|arxiv> <address>`."""
+    if doc in SOURCE_KINDS and address:
+        row = db.execute("SELECT d.id, d.name, d.path, d.sha256 FROM source_meta m JOIN document d ON d.id=m.document_id WHERE m.kind=? AND m.address=?", (doc, address)).fetchone()
+        if not row:
+            sys.exit(f"qr: no {doc} source {address!r}; register it first: qr source add {doc} {address} --as C")
+        return row
+    if address:
+        sys.exit("qr: an address goes with a source kind (notebooklm, web or arxiv): qr extract add web ADDRESS --text '...'")
+    return doc_row(db, doc)
+
+
+def text_matches(snapshot_text, norm):
+    n, start = 0, 0
+    hay = ws(snapshot_text)
+    while True:
+        i = hay.find(norm, start)
+        if i < 0: return n
+        n += 1; start = i + 1   # overlapping hits count too: the text must be unique
+
+
+def check_doc(r):
+    _, name, path, want = r
+    p = Path(path)
+    if not p.exists():
+        sys.exit(f"qr: DOCUMENT MISSING: {name} was registered at {path}; it has moved or been deleted (`qr doc repath`)")
+    got = sha(p)
+    if got != want:
+        sys.exit(f"qr: DOCUMENT CORRUPTED: {name} at {path} has sha256 {got[:12]}, registered {want[:12]}; no extraction of it can be trusted")
+    return p
+
+
+def env_for(db, doc_id, path):
+    env = {"PATH": "/usr/local/bin:/usr/bin:/bin", "LC_ALL": "C.UTF-8", "LANG": "C.UTF-8", "SRC": str(path)}
+    for name, value in db.execute("SELECT name, value FROM variable WHERE document_id IS NULL"):
+        env[name] = value
+    for name, value in db.execute("SELECT name, value FROM variable WHERE document_id=?", (doc_id,)):
+        env[name] = value
+    return env
+
+
+def run(db, r, bash):
+    doc_id, name, _, _ = r
+    path = check_doc(r)
+    env = env_for(db, doc_id, path)
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            p = subprocess.run(["bash", "--noprofile", "--norc", "-c", bash], cwd=tmp, env=env, capture_output=True, timeout=60)
+        except subprocess.TimeoutExpired:
+            sys.exit(f"qr: the extraction command for {name} ran over 60 s")
+    if p.returncode != 0:
+        err = p.stderr.decode(errors='replace')[:400].strip()   # a failure never ends in an empty reason
+        sys.exit(f"qr: the extraction command for {name} failed (exit {p.returncode}): {err or 'it printed nothing and gave no error text, so the passage it looks for is not in the source as the command reads it'}")
+    return p.stdout
+
+
+def lint(db, r, bash):
+    doc_id = r[0]
+    for (path,) in db.execute("SELECT path FROM document"):
+        if path in bash or Path(path).name in bash:
+            sys.exit("qr: the command names a document's path; refer to the document only as \"$SRC\"")
+    if re.search(r"(^|[\s'\"=])(~/|/home/|/root/|/mnt/)", bash):
+        sys.exit("qr: the command names a file path; an extraction reads only \"$SRC\" (and catalog variables)")
+    allowed = {"SRC"} | {n for (n,) in db.execute("SELECT name FROM variable WHERE document_id IS NULL OR document_id=?", (doc_id,))}
+    unknown = sorted(set(VARREF.findall(bash)) - allowed)
+    if unknown:
+        sys.exit(f"qr: unknown variable(s) {unknown}; declare them with `qr var set` (the catalog), or use $SRC")
+
+
+def trash_keep(db, r, uuid, who):
+    """Copy an extraction (row, exact text, line ranges) into the trashbin before it is deleted."""
+    e = db.execute("SELECT id, parent_uuid, bash, fingerprint, chars, note, created_by, created_at FROM extraction WHERE document_id=? AND uuid=?", (r[0], uuid)).fetchone()
+    if not e:
+        return
+    t = db.execute("SELECT text FROM extraction_text WHERE extraction_id=?", (e[0],)).fetchone()
+    tr = [list(x) for x in db.execute("SELECT ordinal, start_line, end_line, comment FROM extraction_trace WHERE extraction_id=? ORDER BY ordinal", (e[0],))]
+    db.execute("INSERT INTO trashbin(doc, uuid, parent_uuid, bash, fingerprint, chars, note, created_by, created_at, text, traces, removed_at, removed_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+               (r[1], uuid, e[1], e[2], e[3], e[4], e[5], e[6], e[7], t[0] if t else None, json.dumps(tr) if tr else None, now(), who))
+
+
+def trash_list(limit):
+    try:
+        db = refs()
+        rows = db.execute("SELECT id, removed_at, removed_by, doc, uuid, chars, restored_at, COALESCE(substr(text, 1, 70), substr(note, 1, 70), '') FROM trashbin ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+    except sqlite3.OperationalError:
+        rows = []   # a system that never removed anything has no trashbin yet
+    for i, at, who, doc, uuid, chars, back, preview in rows:
+        print(f"{i}\t{at}\t{who or '?'}\t{doc}~{uuid}\t{chars} chars\t{'restored ' + back if back else 'in the trashbin'}\t{preview!r}")
+    if not rows:
+        print("# the trashbin is empty")
+
+
+def trash_restore(ref, who):
+    doc, _, u = ref.partition("~")
+    if not doc or len(u) < 8:
+        sys.exit("qr: trash restore needs DOC~UUID (at least 8 characters of the UUID)")
+    db = refs(write=True); coordinator(db, who)
+    rows = db.execute("SELECT id, doc, uuid, parent_uuid, bash, fingerprint, chars, note, created_by, created_at, text, traces FROM trashbin WHERE doc=? AND uuid LIKE ? AND restored_at IS NULL ORDER BY id DESC", (doc, u.lower() + "%")).fetchall()
+    if not rows:
+        REFS.chmod(0o444); sys.exit(f"qr: nothing to restore for {ref} (`qr trash list`)")
+    t = rows[0]
+    if len({x[2] for x in rows}) > 1:
+        REFS.chmod(0o444); sys.exit(f"qr: {ref} matches more than one removed extraction; give more of the UUID")
+    d = db.execute("SELECT id FROM document WHERE name=?", (t[1],)).fetchone()
+    if not d:
+        REFS.chmod(0o444); sys.exit(f"qr: the document {t[1]!r} is not registered any more; restore needs it")
+    if db.execute("SELECT 1 FROM extraction WHERE document_id=? AND uuid=?", (d[0], t[2])).fetchone():
+        REFS.chmod(0o444); sys.exit(f"qr: {t[1]}~{t[2]} exists again; nothing to restore")
+    idx_claim_ref(t[1], t[2])
+    db.execute("INSERT INTO extraction(document_id, uuid, parent_uuid, bash, fingerprint, chars, note, created_by, created_at) VALUES(?,?,?,?,?,?,?,?,?)", (d[0], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9]))
+    eid = db.execute("SELECT id FROM extraction WHERE document_id=? AND uuid=?", (d[0], t[2])).fetchone()[0]
+    if t[10] is not None:
+        db.execute("INSERT INTO extraction_text(extraction_id, text) VALUES(?,?)", (eid, t[10]))
+    for o, s0, e0, c in (json.loads(t[11]) if t[11] else []):
+        db.execute("INSERT INTO extraction_trace(extraction_id, ordinal, start_line, end_line, comment) VALUES(?,?,?,?,?)", (eid, o, s0, e0, c))
+    db.execute("UPDATE trashbin SET restored_at=? WHERE id=?", (now(), t[0]))
+    close_write(db)
+    idx_note_ref(t[1], t[2])
+    print(f"# restored {t[1]}~{t[2]} (it reads again only if the document is unchanged and its fingerprint still matches: `qr read {t[1]}~{t[2]}`)")
+
+
+def trash_import(backup, who):
+    """Bring extractions that a backup holds and the live system lacks into the trashbin (so `trash restore` can bring them back). For removals made before the trashbin existed."""
+    b = sqlite3.connect(f"file:{backup}?mode=ro", uri=True)
+    db = refs(write=True); coordinator(db, who)
+    live = {(n, u) for n, u in db.execute("SELECT d.name, e.uuid FROM extraction e JOIN document d ON d.id=e.document_id")}
+    docs = {n for (n,) in db.execute("SELECT name FROM document")}
+    kept = {(x[0], x[1]) for x in db.execute("SELECT doc, uuid FROM trashbin WHERE restored_at IS NULL")}
+    n = 0
+    for name, u, par, bash, fp, chars, note, by, at, eid in b.execute("SELECT d.name, e.uuid, e.parent_uuid, e.bash, e.fingerprint, e.chars, e.note, e.created_by, e.created_at, e.id FROM extraction e JOIN document d ON d.id=e.document_id"):
+        if (name, u) in live or (name, u) in kept or name not in docs:
+            continue
+        t = b.execute("SELECT text FROM extraction_text WHERE extraction_id=?", (eid,)).fetchone()
+        tr = [list(x) for x in b.execute("SELECT ordinal, start_line, end_line, comment FROM extraction_trace WHERE extraction_id=? ORDER BY ordinal", (eid,))]
+        db.execute("INSERT INTO trashbin(doc, uuid, parent_uuid, bash, fingerprint, chars, note, created_by, created_at, text, traces, removed_at, removed_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   (name, u, par, bash, fp, chars, note, by, at, t[0] if t else None, json.dumps(tr) if tr else None, now(), "import:" + Path(backup).name))
+        n += 1
+    close_write(db)
+    print(f"# {n} extraction(s) from the backup are now in the trashbin (`qr trash list`)")
+
+
+def find_ex(db, doc_id, ref_uuid):
+    rows = db.execute("SELECT uuid, parent_uuid, bash, fingerprint, chars, note FROM extraction WHERE document_id=? AND uuid LIKE ?",
+                      (doc_id, ref_uuid.lower() + "%")).fetchall()
+    if not rows:
+        sys.exit(f"qr: no extraction {ref_uuid} in that document; `qr extract list <doc>`")
+    if len(rows) > 1:
+        sys.exit(f"qr: {ref_uuid} matches {len(rows)} extractions; give more of the UUID")
+    return rows[0]
+
+
+def text_of(db, r, ex):
+    out = run(db, r, ex[2])
+    if hashlib.sha256(out).hexdigest() != ex[3]:
+        sys.exit(f"qr: EXTRACTION CHANGED: {r[1]}~{ex[0]} no longer prints the registered passage "
+                 f"(fingerprint {hashlib.sha256(out).hexdigest()[:12]} vs {ex[3][:12]})")
+    return out.decode("utf-8", errors="replace")
+
+
+def parse_ref(ref):
+    ref = ref.strip().strip("`")
+    if "~" not in ref:
+        sys.exit(f"qr: {ref!r} is not DOC~UUID")
+    return ref.rsplit("~", 1)
+
+
+WORK_HASH_PREFIX = "whs-"
+WORK_HASH = re.compile(re.escape(WORK_HASH_PREFIX) + r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+CLOUD_MARK = Path("/run/secrets/control_token")   # present only inside a remote agent container
+BROKER_URL = "http://127.0.0.1:18030/qr"          # the local gateway, through the SSH link
+READ_ONLY = {"read", "verify", "check", "audit", "doc", "extract", "var", "coordinator", "traces"}
+
+
+def mask(h):
+    return f"{WORK_HASH_PREFIX}…{h[-4:]}"
+
+
+SUBS_DIR = Path(os.environ.get("QR_SUBSCRIPTIONS") or QR_HOME / "subscriptions")   # the one fixed, global folder (the workflow server's add_system_of_refs writes it)
+LOCAL_URL = re.compile(r"^http://(127\.0\.0\.1|localhost):\d{2,5}$")
+
+
+def subscribers():
+    """The projects subscribed to THIS system: the files <key>__<project-id>.json in the global folder, key = sha256 of this folder's real path.
+    Found on every touch, so no path to qr is built into the page. A file that does not parse, or that names an address other than this computer, is ignored."""
+    try:
+        key = system_key()
+        found = []
+        for f in sorted(SUBS_DIR.glob(key + "__*.json")):
+            try:
+                c = json.loads(f.read_text())
+                if c.get("version") == 1 and isinstance(c.get("project_id"), str) and LOCAL_URL.match(str(c.get("url", ""))):
+                    found.append({"url": c["url"].rstrip("/"), "project": c["project_id"]})
+            except (OSError, ValueError, AttributeError):
+                pass
+        return found
+    except OSError:
+        return []
+
+
+def targets():
+    """Where a touch is reported: every subscriber (the project takes only what is its own: `subscribed=1`), else the legacy observe.json beside this script ("auto" routing)."""
+    subs = subscribers()
+    if subs:
+        return [(c["url"], c["project"], "?subscribed=1") for c in subs]
+    cfg = HERE / "observe.json"
+    if not cfg.exists():
+        return []
+    try:
+        c = json.loads(cfg.read_text())
+        return [(c["url"].rstrip("/"), c["slug"], "")]
+    except (OSError, ValueError, KeyError, AttributeError):
+        return []
+
+
+SPOOL_MAX_BYTES = 4 * 1024 * 1024   # a spool that reaches this stops taking events (the page has been down for a very long time)
+
+
+def system_key():
+    return hashlib.sha256(str(HERE.resolve()).encode()).hexdigest()[:16]
+
+
+def spool_file(project):
+    return SUBS_DIR / f"{system_key()}__{project}.spool.jsonl"
+
+
+def send(origin, slug, path, body, q, timeout):
+    """One POST to the page. Returns True when it answered 2xx, "gone" when the page could not be reached AT ALL (nothing was sent, so the event is safe to keep and send later),
+    False for everything else (a 4xx/5xx answer or a timeout: the page may have seen it, so it is never replayed)."""
+    try:
+        req = urllib.request.Request(f"{origin}/api/projects/{slug}/observe/{path}{q}", data=json.dumps(body).encode(),
+                                     headers={"content-type": "application/json", "origin": origin}, method="POST")
+        urllib.request.urlopen(req, timeout=timeout).read()
+        return True
+    except urllib.error.HTTPError:
+        return False
+    except OSError as e:
+        r = getattr(e, "reason", e)
+        import errno
+        if isinstance(r, ConnectionRefusedError) or getattr(r, "errno", None) in (errno.ECONNREFUSED, errno.ENETUNREACH, errno.EHOSTUNREACH):
+            return "gone"
+        return False
+    except Exception:
+        return False
+
+
+def spool(project, path, body):
+    """Keeps an event the page could not take (it is down): one line in <key>__<project id>.spool.jsonl beside the subscription. The page drains it when it starts, and qr drains it
+    on its next touch that the page answers; nothing waits on a clock. Best effort, bounded."""
+    f = spool_file(project)
+    try:
+        if f.exists() and f.stat().st_size >= SPOOL_MAX_BYTES:
+            return
+        line = json.dumps({"id": str(uuidlib.uuid4()), "path": path, "body": body}, separators=(",", ":")) + "\n"
+        fd = os.open(f, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode())   # one write of a small line: appends of concurrent qr runs do not interleave
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def drain(origin, project, timeout=1.5):
+    """The page answered, so it is up: replay what it missed, oldest first. The file is claimed by an atomic rename, so two drainers (this one and the page's own start-up) never replay the same
+    event. Events the page still cannot reach go back into the spool; a 4xx or a timeout drops the event (it may have been seen)."""
+    f = spool_file(project)
+    claim = f.with_name(f.name + f".draining.{os.getpid()}")
+    try:
+        f.rename(claim)
+    except OSError:
+        return
+    try:
+        lines = claim.read_text().splitlines()
+    except OSError:
+        return
+    rest = []
+    for i, l in enumerate(lines):
+        try:
+            ev = json.loads(l)
+            path, body = ev["path"], ev["body"]
+        except (ValueError, KeyError, TypeError):
+            continue
+        if send(origin, project, path, body, "?subscribed=1", timeout) == "gone":
+            rest = lines[i:]
+            break
+    for l in rest:
+        try:
+            fd = os.open(f, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, (l + "\n").encode())
+            finally:
+                os.close(fd)
+        except OSError:
+            break
+    try:
+        claim.unlink()
+    except OSError:
+        pass
+
+
+def post(path, body, timeout=1.5):
+    """Tells every subscriber about a qr touch, all at once. Best effort: a page that is down never fails a read. The write reaches the project's database, and the page follows it when it is open.
+    A subscriber the page cannot reach is spooled and caught up later (see spool, drain). Every event carries its own time (`at`), so a replay records when it happened."""
+    body = {**body, "at": body.get("at") or now_ms()}
+    def one(t):
+        origin, slug, q = t
+        r = send(origin, slug, path, body, q, timeout)
+        if q:   # a subscriber (observe.json has no spool)
+            if r == "gone":
+                spool(slug, path, body)
+            elif r is True and spool_file(slug).exists():
+                drain(origin, slug, timeout)
+    ts = targets()
+    if len(ts) <= 1:
+        for t in ts:
+            one(t)
+        return
+    import threading
+    th = [threading.Thread(target=one, args=(t,)) for t in ts]
+    for x in th:
+        x.start()
+    for x in th:
+        x.join(timeout + 3)
+
+
+# ---- The global index of systems of refs ----
+# One SQLite file in the fixed global folder, beside the subscriptions. It lets a work-hash, and a DOC~UUID, name ONE system of refs (one qr) wherever that system lives:
+#   system            every system: its key (the first 16 hex of sha256 of its real path, the same key the subscription files use), its folder and its qr script
+#   system_ref        every DOC~UUID of every system; the PRIMARY KEY (doc, uuid) is what makes a reference name exactly one system
+#   system_work_hash  every work-hash as its SHA-256 (the hash itself is a secret and is never written here), with the peer and its system
+#   system_ref_conflict  a DOC~UUID that two systems both hold: the second one is not indexed, and the reference is ambiguous until one of them is renamed
+# qr keeps it current (init, extract add, extract rm, workhash ensure); `qr systems sync` rebuilds a system's rows from its own databases. A failure of the index never fails a
+# read, but `extract add` REFUSES a DOC~UUID another system already holds, because that reference could not be told apart afterwards.
+INDEX = SUBS_DIR / "systems.sqlite"
+SCHEMA_INDEX = """
+CREATE TABLE IF NOT EXISTS system(key TEXT PRIMARY KEY CHECK(length(key) = 16), qr_dir TEXT NOT NULL UNIQUE, qr_bin TEXT NOT NULL, registered_at TEXT NOT NULL, synced_at TEXT);
+CREATE TABLE IF NOT EXISTS system_ref(doc TEXT NOT NULL, uuid TEXT NOT NULL CHECK(length(uuid) >= 8), system_key TEXT NOT NULL REFERENCES system(key) ON DELETE CASCADE, PRIMARY KEY(doc, uuid)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS system_ref_system ON system_ref(system_key);
+CREATE TABLE IF NOT EXISTS system_work_hash(hash_sha256 TEXT PRIMARY KEY CHECK(length(hash_sha256) = 64), system_key TEXT NOT NULL REFERENCES system(key) ON DELETE CASCADE, peer TEXT NOT NULL, UNIQUE(system_key, peer)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS system_ref_conflict(doc TEXT NOT NULL, uuid TEXT NOT NULL, system_key TEXT NOT NULL REFERENCES system(key) ON DELETE CASCADE, noted_at TEXT NOT NULL, PRIMARY KEY(doc, uuid, system_key)) WITHOUT ROWID;
+"""
+PRUNE = {"node_modules", ".git", "originals", "worktrees", "__pycache__", ".venv", "dist", "venv"}
+
+
+def key_of(folder):
+    return hashlib.sha256(str(Path(folder).resolve()).encode()).hexdigest()[:16]
+
+
+def idx_db():
+    INDEX.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(INDEX, timeout=5)
+    db.execute("PRAGMA foreign_keys=ON")
+    db.execute("PRAGMA journal_mode=WAL")
+    db.executescript(SCHEMA_INDEX)
+    return db
+
+
+def idx_register(db, folder):
+    folder = Path(folder).resolve()
+    k = key_of(folder)
+    # qr_bin is kept for older readers: it is the one qr for every system (a sync rewrites an older row's per-folder path)
+    db.execute("INSERT INTO system(key, qr_dir, qr_bin, registered_at) VALUES(?,?,?,?) ON CONFLICT(key) DO UPDATE SET qr_bin = excluded.qr_bin", (k, str(folder), str(ONE_QR), now()))
+    return k
+
+
+def hash_key(h):
+    return hashlib.sha256(h.encode()).hexdigest()
+
+
+def idx_sync(db, folder):
+    """Makes the index rows of one system equal to what its own databases hold (read-only opens). Returns (refs, added, removed, work_hashes, conflicts)."""
+    folder = Path(folder).resolve()
+    k = idx_register(db, folder)
+    want, hashes = set(), {}
+    r = sqlite3.connect(f"file:{folder}/refs.sqlite?mode=ro", uri=True)
+    try:
+        want = {(d, u) for d, u in r.execute("SELECT d.name, e.uuid FROM extraction e JOIN document d ON d.id = e.document_id")}
+    finally:
+        r.close()
+    if (folder / "reads.sqlite").exists():
+        w = sqlite3.connect(f"file:{folder}/reads.sqlite?mode=ro", uri=True)
+        try:
+            hashes = {h: p for h, p in w.execute("SELECT hash, peer FROM work_hash")}
+        except sqlite3.Error:
+            hashes = {}
+        finally:
+            w.close()
+    have = {(d, u) for d, u in db.execute("SELECT doc, uuid FROM system_ref WHERE system_key=?", (k,))}
+    removed = have - want
+    for d, u in removed:
+        db.execute("DELETE FROM system_ref WHERE doc=? AND uuid=? AND system_key=?", (d, u, k))
+    added = conflicts = 0
+    db.execute("DELETE FROM system_ref_conflict WHERE system_key=?", (k,))
+    for d, u in sorted(want - have):
+        try:
+            db.execute("INSERT INTO system_ref(doc, uuid, system_key) VALUES(?,?,?)", (d, u, k)); added += 1
+        except sqlite3.IntegrityError:   # another system holds this exact DOC~UUID: it is recorded, not indexed
+            db.execute("INSERT OR IGNORE INTO system_ref_conflict(doc, uuid, system_key, noted_at) VALUES(?,?,?,?)", (d, u, k, now())); conflicts += 1
+    keep = [hash_key(h) for h in hashes]
+    db.execute("DELETE FROM system_work_hash WHERE system_key=? AND hash_sha256 NOT IN (%s)" % ",".join("?" * len(keep)), (k, *keep))
+    for h, peer in hashes.items():
+        db.execute("INSERT OR REPLACE INTO system_work_hash(hash_sha256, system_key, peer) VALUES(?,?,?)", (hash_key(h), k, peer))
+    db.execute("UPDATE system SET synced_at=? WHERE key=?", (now(), k))
+    db.commit()
+    return len(want), added, len(removed), len(hashes), conflicts
+
+
+def idx_claim_ref(doc, uuid):
+    """Before an extraction is written: a DOC~UUID that another system already holds is refused (it could not be told apart afterwards). Best effort otherwise."""
+    try:
+        db = idx_db()
+        try:
+            row = db.execute("SELECT s.qr_dir FROM system_ref r JOIN system s ON s.key = r.system_key WHERE r.doc=? AND r.uuid=? AND r.system_key<>?", (doc, uuid, key_of(HERE))).fetchone()
+        finally:
+            db.close()
+    except sqlite3.Error:
+        return
+    if row:
+        REFS.exists() and REFS.chmod(0o444)
+        sys.exit(f"qr: {doc}~{uuid} already names an extraction in another system of references ({row[0]}); a reference must name one system. Choose another --uuid (or leave it out).")
+
+
+def idx_do(fn):
+    """Runs an index update; the index never fails the command that called it."""
+    try:
+        db = idx_db()
+        try:
+            fn(db); db.commit()
+        finally:
+            db.close()
+    except (sqlite3.Error, OSError):
+        pass
+
+
+def idx_note_ref(doc, uuid):
+    def f(db):
+        k = idx_register(db, HERE)
+        try:
+            db.execute("INSERT OR IGNORE INTO system_ref(doc, uuid, system_key) VALUES(?,?,?)", (doc, uuid, k))
+        except sqlite3.IntegrityError:
+            pass
+    idx_do(f)
+
+
+def idx_forget_ref(doc, uuid):
+    idx_do(lambda db: db.execute("DELETE FROM system_ref WHERE doc=? AND uuid=? AND system_key=?", (doc, uuid, key_of(HERE))))
+
+
+def idx_note_hash(h, peer):
+    def f(db):
+        k = idx_register(db, HERE)
+        db.execute("INSERT OR REPLACE INTO system_work_hash(hash_sha256, system_key, peer) VALUES(?,?,?)", (hash_key(h), k, peer))
+    idx_do(f)
+
+
+def idx_resolve_ref(db, ref):
+    """DOC~UUID (the UUID may be cut to 8 or more characters) -> (qr_bin, qr_dir) of the ONE system that holds it; or an error text. Matches in several systems are ambiguous."""
+    doc, _, u = ref.strip().strip("`").rpartition("~")
+    if not doc or len(u) < 8:
+        return None, f"{ref!r} is not DOC~UUID"
+    rows = db.execute("SELECT DISTINCT s.qr_bin, s.qr_dir FROM system_ref r JOIN system s ON s.key = r.system_key WHERE r.doc=? AND r.uuid = ?", (doc, u.lower())).fetchall()
+    if not rows:
+        rows = db.execute("SELECT DISTINCT s.qr_bin, s.qr_dir FROM system_ref r JOIN system s ON s.key = r.system_key WHERE r.doc=? AND substr(r.uuid, 1, ?) = ?", (doc, len(u), u.lower())).fetchall()
+    if db.execute("SELECT 1 FROM system_ref_conflict WHERE doc=? AND substr(uuid, 1, ?) = ?", (doc, len(u), u.lower())).fetchone():
+        return None, f"{ref} is held by more than one system of references (see `qr systems check`): it names no single qr"
+    if not rows:
+        return None, f"no system of references holds {ref} (is its system listed? `qr systems discover ROOT`)"
+    if len(rows) > 1:
+        return None, f"{ref} is held by {len(rows)} systems: " + ", ".join(r[1] for r in rows)
+    return rows[0], None
+
+
+def idx_resolve_hash(db, h):
+    row = db.execute("SELECT s.qr_bin, s.qr_dir, w.peer FROM system_work_hash w JOIN system s ON s.key = w.system_key WHERE w.hash_sha256=?", (hash_key(h.strip()),)).fetchone()
+    return row
+
+
+def discover(roots):
+    found = []
+    for root in roots:
+        for cur, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in PRUNE]
+            if "refs.sqlite" in files:   # a system is its data folder; it holds no qr
+                found.append(Path(cur).resolve())
+                dirs[:] = []
+    return sorted(set(found))
+
+
+def systems_cmd(a):
+    """`qr systems ...`: the global index. Read commands for anyone; the cloud broker does not allow them."""
+    db = idx_db()
+    try:
+        if a.action == "sync":
+            for f in ([Path(x) for x in a.args] or [need_system()]):
+                refs_n, added, removed, hashes, conflicts = idx_sync(db, f)
+                print(f"{Path(f).resolve()}\trefs {refs_n} (+{added} -{removed})\twork-hashes {hashes}\tconflicts {conflicts}")
+        elif a.action == "discover":
+            if not a.args:
+                sys.exit("qr: systems discover needs at least one ROOT folder to look under")
+            for f in discover(a.args):
+                refs_n, added, removed, hashes, conflicts = idx_sync(db, f)
+                print(f"{f}\trefs {refs_n} (+{added} -{removed})\twork-hashes {hashes}\tconflicts {conflicts}")
+        elif a.action == "list":
+            for k, d, rn, hn, sy in db.execute("SELECT s.key, s.qr_dir, (SELECT COUNT(*) FROM system_ref r WHERE r.system_key=s.key), (SELECT COUNT(*) FROM system_work_hash w WHERE w.system_key=s.key), COALESCE(s.synced_at,'never') FROM system s ORDER BY s.qr_dir"):
+                print(f"{k}\t{d}\trefs {rn}\twork-hashes {hn}\tsynced {sy}\t{'ok' if (Path(d) / 'refs.sqlite').exists() else 'MISSING'}")
+        elif a.action == "resolve-ref":
+            if len(a.args) != 1:
+                sys.exit("qr: systems resolve-ref takes one DOC~UUID")
+            row, err = idx_resolve_ref(db, a.args[0])
+            if err:
+                print(f"qr: {err}", file=sys.stderr); sys.exit(4 if ("more than one" in err or "held by" in err) else 3)
+            print(row[1])   # the system folder: every system runs the one qr, so the folder is what names it
+        elif a.action == "resolve-hash":
+            if len(a.args) != 1:
+                sys.exit("qr: systems resolve-hash takes one work-hash")
+            row = idx_resolve_hash(db, a.args[0])
+            if not row:
+                print("qr: no system of references issued this work-hash", file=sys.stderr); sys.exit(3)
+            print(row[1])
+        elif a.action == "forget":
+            n = 0
+            for f in a.args:
+                n += db.execute("DELETE FROM system WHERE key=? OR qr_dir=?", (key_of(f) if Path(f).exists() else "-", str(Path(f).resolve()))).rowcount
+            db.commit(); print(f"forgot {n} system(s)")
+        elif a.action == "prune":   # systems whose folder or refs.sqlite is gone (a throwaway test system, a moved folder): their rows go.
+            gone = [k for k, d in db.execute("SELECT key, qr_dir FROM system") if not (Path(d) / "refs.sqlite").exists()]
+            for k in gone:
+                db.execute("DELETE FROM system WHERE key=?", (k,))
+            db.commit(); print(f"pruned {len(gone)} system(s)")
+        elif a.action == "check":
+            bad = 0
+            for k, d in db.execute("SELECT key, qr_dir FROM system"):
+                if not (Path(d) / "refs.sqlite").exists():
+                    print(f"MISSING\t{d}"); bad += 1
+            for d, u, sd in db.execute("SELECT c.doc, c.uuid, s.qr_dir FROM system_ref_conflict c JOIN system s ON s.key=c.system_key"):
+                print(f"CONFLICT\t{d}~{u}\talso in {sd}"); bad += 1
+            for k, d in db.execute("SELECT key, qr_dir FROM system"):
+                if not (Path(d) / "refs.sqlite").exists():
+                    continue
+                want = sqlite3.connect(f"file:{d}/refs.sqlite?mode=ro", uri=True)
+                try:
+                    n = want.execute("SELECT COUNT(*) FROM extraction").fetchone()[0]
+                finally:
+                    want.close()
+                got = db.execute("SELECT COUNT(*) FROM system_ref WHERE system_key=?", (k,)).fetchone()[0]
+                conf = db.execute("SELECT COUNT(*) FROM system_ref_conflict WHERE system_key=?", (k,)).fetchone()[0]
+                if got + conf != n:
+                    print(f"DRIFT\t{d}\tindex {got}+{conf} conflicts, system {n} (run `qr systems sync {d}`)"); bad += 1
+            print("ok" if not bad else f"{bad} problem(s)")
+            sys.exit(0 if not bad else 1)
+    finally:
+        db.close()
+
+
+def peer_of(work_hash):
+    """The peer a work-hash belongs to. An unknown hash stops the command; no hash at all means a local session, which passes."""
+    if work_hash is None:
+        return None
+    row = reads().execute("SELECT peer FROM work_hash WHERE hash=?", (work_hash,)).fetchone()
+    if not row:
+        sys.exit("qr: unknown work-hash")
+    return row[0]
+
+
+def _ppid(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        n = int(stat[stat.rindex(")") + 1:].split()[1])
+        return n if n > 1 else None
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def own_session_id():
+    """The Claude Code session this command runs under: the nearest parent process (at most six up) that has a ~/.claude/sessions/<pid>.json naming itself.
+    None when qr is not run by a Claude Code session. This is how a LOCAL coder, which has no work-hash, is named."""
+    cfg = Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude")
+    pid = _ppid(os.getpid())
+    for _ in range(6):
+        if pid is None:
+            return None
+        try:
+            e = json.loads((cfg / "sessions" / f"{pid}.json").read_text())
+            if e.get("pid") == pid and isinstance(e.get("sessionId"), str) and e["sessionId"]:
+                return e["sessionId"]
+        except (OSError, ValueError, AttributeError):
+            pass
+        pid = _ppid(pid)
+    return None
+
+
+def get(path, timeout=1.5):
+    """A GET to the workflow page; None when it is down or answers badly. Best effort, like post. With subscribers, each is asked and the first answer that names a project member wins;
+    otherwise the first answer is returned (so the reason a session is nobody's still reaches `qr whoami`)."""
+    first = None
+    for origin, slug, q in targets():
+        try:
+            sep = "&" if "?" in path and q else ""
+            req = urllib.request.Request(f"{origin}/api/projects/{slug}/observe/{path}{(sep + q.lstrip('?')) if sep else q}", headers={"origin": origin})
+            r = json.loads(urllib.request.urlopen(req, timeout=timeout).read())
+        except Exception:
+            continue
+        if r.get("peer"):
+            return r
+        first = first if first is not None else r
+    return first
+
+
+def observe(peer, verb, ok, ref=None):
+    if os.environ.get("QR_SOURCE") == "system":  # the routing tool resolving references is not a read
+        return
+    doc, uuid = ref if ref else (None, None)
+    body = {"peer": peer, "verb": verb, "doc": doc, "uuid": uuid, "ok": ok,
+            "source": "cloud" if os.environ.get("QR_SOURCE") == "cloud" else "local"}
+    if peer is None:   # no work-hash: a local session is named by the Claude Code process above this command
+        sid = own_session_id()
+        if sid:
+            body["session_id"] = sid
+    post("read", body)
+
+
+def take_work_hash(argv):
+    """Removes --work-hash H from argv (it applies to every read command) and returns it; QR_WORK_HASH is the same thing as an environment variable."""
+    out, h, i = [], os.environ.get("QR_WORK_HASH"), 0
+    while i < len(argv):
+        if argv[i] == "--work-hash" and i + 1 < len(argv):
+            h = argv[i + 1]
+            i += 2
+        elif argv[i].startswith("--work-hash="):
+            h = argv[i].split("=", 1)[1]
+            i += 1
+        else:
+            out.append(argv[i])
+            i += 1
+    return out, h
+
+
+def take_system(argv):
+    """Removes --system DIR from argv and returns DIR (None when it is not given); QR_SYSTEM is the same thing as an environment variable."""
+    out, d, i = [], os.environ.get("QR_SYSTEM") or None, 0
+    while i < len(argv):
+        if argv[i] == "--system" and i + 1 < len(argv):
+            d = argv[i + 1]
+            i += 2
+        elif argv[i].startswith("--system="):
+            d = argv[i].split("=", 1)[1]
+            i += 1
+        else:
+            out.append(argv[i])
+            i += 1
+    return out, d
+
+
+def set_system(d):
+    """HERE, REFS and READS name the system folder d: an absolute path, never inside the script's own folder. A qr this one starts (qr code ...) names the same system."""
+    global HERE, REFS, READS, SOURCES_DIR
+    p = Path(d)
+    if not p.is_absolute():
+        sys.exit("qr: --system (QR_SYSTEM) must be the absolute path of the system's folder")
+    p = p.resolve()
+    if _inside(p, SKILL_SCRIPTS):
+        sys.exit("qr: a system of references never lives inside the folder of the qr script")
+    HERE, REFS, READS = p, p / "refs.sqlite", p / "reads.sqlite"
+    os.environ["QR_SYSTEM"] = str(p)
+    SOURCES_DIR = _sources_dir()
+
+
+def need_system():
+    """The system folder of this call, or a stop that says how to name it."""
+    if HERE is None:
+        sys.exit("qr: name the system of references: --system DIR (or QR_SYSTEM=DIR), the folder that holds its refs.sqlite")
+    return HERE
+
+
+def broker(argv, work_hash):
+    """Inside the cloud container the references are not on this disk: a read command goes to the local broker, which checks the work-hash."""
+    fetch_to = None
+    if argv and argv[0] == "fetch-source":
+        # The full original source of an extraction you were delegated: the broker checks your pass and returns the text; it is written HERE, into your own folder,
+        # as a new read-only file. Only the source name travels to the broker; the file name stays on this side.
+        if len(argv) != 3:
+            sys.exit("qr: usage: fetch-source SOURCE CONTENT_FILE_PATH --work-hash <your work-hash>")
+        fetch_to = Path(argv[2])
+        if not fetch_to.is_absolute() or fetch_to.name.startswith(".") or not fetch_to.parent.is_dir() or fetch_to.parent.resolve() != fetch_to.parent or fetch_to.exists() or fetch_to.is_symlink():
+            sys.exit("qr: CONTENT_FILE_PATH must be an absolute path of a NEW file (no leading dot) in an existing folder you reach without a symlink")
+        argv = argv[:2]
+    elif not argv or argv[0] not in READ_ONLY:
+        sys.exit("qr: cloud agents may only run read commands; report a needed change to your delegator")
+    if not work_hash:
+        sys.exit("qr: cloud agents must give the work-hash from their delegation: qr read DOC~UUID --work-hash <your work-hash>")
+    req = urllib.request.Request(BROKER_URL, data=json.dumps({"script": str(ONE_QR), "argv": argv, "work_hash": work_hash}).encode(),   # the broker takes the system from the work-hash
+                                 headers={"content-type": "application/json", "x-cgcp-token": CLOUD_MARK.read_text().strip()}, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=120) as res:
+            r = json.loads(res.read())
+    except urllib.error.HTTPError as e:
+        sys.exit(f"qr: the broker refused this: {e.read().decode(errors='replace')[:300]}")
+    except OSError as e:
+        sys.exit(f"qr: the broker is not reachable ({e}); tell your delegator")
+    if fetch_to is not None and r.get("code", 1) == 0:
+        fd = os.open(fetch_to, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o444)   # never over an existing file
+        with os.fdopen(fd, "w") as f:
+            f.write(r.get("stdout", ""))
+        print(json.dumps({"saved": str(fetch_to), "bytes": len(r.get("stdout", "").encode("utf-8")), "note": "the whole original source; read it with your file tools"}))
+        sys.exit(0)
+    if fetch_to is None:
+        sys.stdout.write(r.get("stdout", ""))
+    sys.stderr.write(r.get("stderr", ""))
+    sys.exit(r.get("code", 1))
+
+
+def list_window(a, fields):
+    """The window flags of a list command (--search, --field, --limit, --page-num) checked once: (needle or None, field, limit or None, page)."""
+    if a.search is not None and not a.search:
+        sys.exit("qr: --search needs a non-empty text")
+    if a.field is not None and a.search is None:
+        sys.exit("qr: --field needs --search")
+    if a.page_num is not None and a.limit is None:
+        sys.exit("qr: --page-num needs --limit")
+    if a.limit is not None and not 1 <= a.limit <= 1000:
+        sys.exit("qr: --limit is a whole number from 1 to 1000")
+    if a.page_num is not None and a.page_num < 1:
+        sys.exit("qr: --page-num is a whole number from 1")
+    return a.search, a.field or "any", a.limit, a.page_num or 1
+
+
+def apply_window(rows, texts, needle, limit, page):
+    """rows keep their order. A search is a case-insensitive (casefold) literal substring over texts(row); a limit makes pages of that size and returns the footer line
+    `# page P of N (M matches)` (None when no limit is given, so the plain output never changes)."""
+    if needle is not None:
+        n = needle.casefold()
+        rows = [r for r in rows if any(n in t.casefold() for t in texts(r))]
+    if limit is None:
+        return rows, None
+    total = len(rows)
+    return rows[(page - 1) * limit: page * limit], f"# page {page} of {max(1, -(-total // limit))} ({total} matches)"
+
+
+def main():
+    sys.argv[1:], work_hash = take_work_hash(sys.argv[1:])
+    if CLOUD_MARK.exists():
+        broker(sys.argv[1:], work_hash)
+    sys.argv[1:], system_dir = take_system(sys.argv[1:])
+    if system_dir:
+        set_system(system_dir)
+    ap = argparse.ArgumentParser(prog="qr", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s = ap.add_subparsers(dest="cmd", required=True)
+    p = s.add_parser("init"); p.add_argument("--coordinators", required=True)
+    p = s.add_parser("coordinator"); p.add_argument("action", choices=["add", "rm", "list"]); p.add_argument("name", nargs="?"); p.add_argument("--as", dest="who")
+    p = s.add_parser("doc"); p.add_argument("action", choices=["add", "repath", "list"]); p.add_argument("name", nargs="?")
+    p.add_argument("path", nargs="?"); p.add_argument("--origin", default=""); p.add_argument("--as", dest="who")
+    p.add_argument("--search", help="list only: keep the documents whose text contains this (case-insensitive, literal)"); p.add_argument("--field", choices=["name", "path", "origin", "any"], help="list only: where to search (default any)")
+    p.add_argument("--limit", type=int, help="list only: page size, 1 to 1000; adds a final '# page P of N (M matches)' line"); p.add_argument("--page-num", dest="page_num", type=int, help="list only: which page, from 1 (needs --limit)")
+    p = s.add_parser("var"); p.add_argument("action", choices=["set", "list"]); p.add_argument("name", nargs="?")
+    p.add_argument("value", nargs="?"); p.add_argument("--doc"); p.add_argument("--as", dest="who")
+    p = s.add_parser("source"); p.add_argument("action", choices=["add", "list"]); p.add_argument("kind", nargs="?"); p.add_argument("address", nargs="?")
+    p.add_argument("--name"); p.add_argument("--from-stdin", dest="from_stdin", action="store_true"); p.add_argument("--as", dest="who")
+    p = s.add_parser("code"); p.add_argument("action", choices=["add", "list", "repath"]); p.add_argument("name", nargs="?"); p.add_argument("new_path", nargs="?")
+    p.add_argument("--file", dest="code_file"); p.add_argument("--lines", action="append", default=[], metavar="S-E=comment"); p.add_argument("--note", default=""); p.add_argument("--as", dest="who")
+    p.add_argument("--search"); p.add_argument("--field"); p.add_argument("--limit"); p.add_argument("--page-num", dest="page_num")
+    p = s.add_parser("trash"); p.add_argument("action", choices=["list", "restore", "import"]); p.add_argument("ref", nargs="?"); p.add_argument("--limit", type=int, default=20); p.add_argument("--as", dest="who")
+    p = s.add_parser("strict"); p.add_argument("action", choices=["on", "off", "status"])
+    p = s.add_parser("extract"); p.add_argument("action", choices=["add", "list", "rm", "status"]); p.add_argument("doc"); p.add_argument("address", nargs="?")
+    p.add_argument("--text", help="add: the EXACT words of the passage; they must occur exactly once in the source"); p.add_argument("--uuid"); p.add_argument("--note", default="")
+    p.add_argument("--lines", action="append", default=[], metavar="S-E=comment")
+    p.add_argument("--as", dest="who")
+    p.add_argument("--search", help="list only: keep the extractions whose text contains this (case-insensitive, literal)"); p.add_argument("--field", choices=["note", "bash", "uuid", "author", "any"], help="list only: where to search (default any)")
+    p.add_argument("--limit", type=int, help="list only: page size, 1 to 1000; adds a final '# page P of N (M matches)' line"); p.add_argument("--page-num", dest="page_num", type=int, help="list only: which page, from 1 (needs --limit)")
+    p = s.add_parser("workhash"); p.add_argument("action", choices=["ensure"]); p.add_argument("peer"); p.add_argument("--as", dest="who", required=True)
+    p = s.add_parser("read"); p.add_argument("ref")
+    p = s.add_parser("traces"); p.add_argument("ref")
+    p = s.add_parser("verify"); p.add_argument("ref"); p.add_argument("quote")
+    p = s.add_parser("check"); p.add_argument("file"); p.add_argument("--strict", action="store_true")
+    s.add_parser("audit")
+    s.add_parser("whoami")
+    p = s.add_parser("systems"); p.add_argument("action", choices=["sync", "discover", "list", "resolve-ref", "resolve-hash", "forget", "prune", "check"]); p.add_argument("args", nargs="*")
+    a = ap.parse_args()
+    if a.cmd != "systems":   # every command but the global index works on one system
+        need_system()
+    if a.cmd == "whoami":   # the diagnostic for a local session: what qr sees above it and what the workflow server makes of it
+        sid = own_session_id()
+        if not sid:
+            print("no Claude Code session above this command: your reads are not attributed to anyone")
+            return
+        print(f"session {sid}")
+        r = get("whoami?session_id=" + sid)
+        if r is None:
+            print("the workflow server did not answer: nothing could be checked")
+        elif r.get("peer"):
+            print(f"you are {r['peer']} in project {r.get('project')}: your qr reads are attributed to you")
+        else:
+            why = r.get("skipped") or "this session is not a member of any project"
+            print(f"{why}: your reads are not attributed")
+        return
+    if a.cmd == "systems":
+        return systems_cmd(a)
+    if a.cmd == "workhash":
+        coordinator(refs(), a.who)
+        rdb = reads()
+        # INSERT OR IGNORE first: two agents minting the same peer's hash at once must both end up with the one that was stored
+        rdb.execute("INSERT OR IGNORE INTO work_hash VALUES(?,?,?)", (WORK_HASH_PREFIX + str(uuidlib.uuid4()), a.peer, now()))
+        rdb.commit()
+        h = rdb.execute("SELECT hash FROM work_hash WHERE peer=?", (a.peer,)).fetchone()[0]
+        idx_note_hash(h, a.peer)   # the global index learns it as a SHA-256: the work-hash now names this system
+        post("work-hash", {"peer": a.peer, "masked": mask(h)})
+        print(h)
+        return
+    peer = peer_of(work_hash)
+    if a.cmd in ("check", "audit") or (a.cmd in ("doc", "extract", "var", "coordinator") and a.action == "list"):
+        import atexit as _ae
+        verb = a.cmd if a.cmd in ("check", "audit") else f"{a.cmd} list"
+        _ae.register(lambda: observe(peer, verb, True))
+    import atexit
+    atexit.register(lambda: REFS.exists() and REFS.chmod(0o444))  # refs.sqlite returns to read-only on every exit path
+
+    if a.cmd == "init":
+        if (HERE / "qr").exists():
+            sys.exit(f"qr: {HERE} holds a copy of qr; a system folder holds data only. Remove it: every system runs the one qr, {ONE_QR}")
+        HERE.mkdir(exist_ok=True)   # a new system is a new (or empty) folder; its parent must exist
+        if REFS.exists():
+            sys.exit("qr: refs.sqlite exists already")
+        db = sqlite3.connect(REFS)
+        db.executescript(SCHEMA_REFS)
+        for n in [x.strip() for x in a.coordinators.split(",") if x.strip()]:
+            db.execute("INSERT INTO coordinator VALUES(?,?)", (n, now()))
+        close_write(db)
+        reads().close()
+        idx_do(lambda idb: idx_register(idb, HERE))   # a new system is listed in the global index from its first minute
+        print(f"# initialised {REFS.name} (coordinators: {a.coordinators}) and {READS.name}")
+        return
+
+    if a.cmd == "coordinator":
+        if a.action == "list":
+            for n, t in refs().execute("SELECT name, added_at FROM coordinator ORDER BY name"):
+                print(f"{n}\t{t}")
+            return
+        if not a.name or not a.who:
+            sys.exit("qr: coordinator add|rm needs NAME and --as C")
+        db = refs(write=True); coordinator(db, a.who)
+        if a.action == "add":
+            db.execute("INSERT OR IGNORE INTO coordinator VALUES(?,?)", (a.name, now())); close_write(db)
+            print(f"# coordinator {a.name} added")
+        else:
+            left = db.execute("SELECT COUNT(*) FROM coordinator WHERE name<>?", (a.name,)).fetchone()[0]
+            if left == 0:
+                sys.exit("qr: refusing to retire the last coordinator; the system of references needs one owner")
+            db.execute("DELETE FROM coordinator WHERE name=?", (a.name,)); close_write(db)
+            print(f"# coordinator {a.name} retired (reads only from now on)")
+        return
+
+    if a.cmd == "source":
+        if a.action == "list":
+            db = refs()
+            try:
+                rows = db.execute("SELECT m.kind, m.address, d.name, d.sha256, d.bytes FROM source_meta m JOIN document d ON d.id=m.document_id ORDER BY d.name").fetchall()
+            except sqlite3.OperationalError:
+                rows = []   # no source registered yet in a system made before sources existed
+            for kind, address, name, h, b in rows:
+                print(f"{name}\t{kind}\t{address}\t{b} bytes\t{h[:12]}")
+            return
+        if a.kind not in SOURCE_KINDS or not a.address:
+            sys.exit("qr: source add <notebooklm|web|arxiv> <address> [--name NAME] --as C")
+        require_kind_allowed(a.kind)
+        db = refs(write=True); coordinator(db, a.who)
+        if db.execute("SELECT d.name FROM source_meta m JOIN document d ON d.id=m.document_id WHERE m.kind=? AND m.address=?", (a.kind, a.address)).fetchone():
+            REFS.chmod(0o444); sys.exit(f"qr: {a.kind} {a.address} is already registered")
+        try:
+            text = source_text(a.kind, a.address, a.from_stdin)
+        except SystemExit:
+            REFS.chmod(0o444); raise
+        if not text.strip():
+            REFS.chmod(0o444); sys.exit("qr: the source has no text")
+        sw = len(text.split())
+        if not NO_MINIMUMS and sw < MIN_SOURCE_WORDS.get(a.kind, 0):
+            REFS.chmod(0o444); sys.exit(f"qr: refused: this {a.kind} source has {sw} words; a {a.kind} source is at least {MIN_SOURCE_WORDS[a.kind]} words, because a shorter one is a stub and not a reference. Nothing was registered.")
+        name = a.name or f"{a.kind}:{slug_of(a.address)}"
+        if db.execute("SELECT 1 FROM document WHERE name=?", (name,)).fetchone():
+            REFS.chmod(0o444); sys.exit(f"qr: a document named {name} exists; pass --name")
+        data = text.encode("utf-8"); h = hashlib.sha256(data).hexdigest()
+        SOURCES_DIR.mkdir(exist_ok=True)
+        snap = SOURCES_DIR / f"{a.kind}-{h[:16]}.txt"
+        if not snap.exists():
+            snap.write_bytes(data); snap.chmod(0o444)
+        cur = db.execute("INSERT INTO document(name, path, sha256, bytes, origin, registered_by, registered_at) VALUES(?,?,?,?,?,?,?)",
+                         (name, str(snap), h, len(data), f"{a.kind} {a.address} (snapshot {now()})", a.who, now()))
+        db.execute("INSERT INTO source_meta(document_id, kind, address) VALUES(?,?,?)", (cur.lastrowid, a.kind, a.address))
+        close_write(db)
+        print(f"{name}\t{a.kind}\t{a.address}\t{len(data)} bytes\tsha256 {h[:12]}")
+        first = next((ws(l) for l in text.splitlines() if l.strip()), "")   # show what was registered, so a wrong page (an error page, the wrong article) is seen at once
+        print(f"# the source has {sw} words; its first line: {first[:100]!r}")
+        return
+
+    if a.cmd == "code":
+        # The one file source is a CODE SECTION: a code file and line ranges, each with its comment. Other files (notes, drafts, anything an AI or someone else wrote) are not registered.
+        global CODE_MODE
+        base = [sys.argv[0]]
+        if a.action == "list":
+            argv = base + ["doc", "list"] + sum(([f"--{k.replace('_', '-')}", v] for k, v in (("search", a.search), ("field", a.field), ("limit", a.limit), ("page_num", a.page_num)) if v), [])
+        elif a.action == "repath":
+            if not (a.name and a.new_path):
+                sys.exit("qr: code repath needs NAME and NEW_PATH")
+            argv = base + ["doc", "repath", a.name, a.new_path, "--as", a.who or ""]
+        else:
+            if not a.code_file or not a.lines:
+                sys.exit("qr: code add needs --file PATH and at least one --lines START-END=what this section does")
+            p0 = Path(a.code_file).expanduser().resolve()
+            if not p0.is_file():
+                sys.exit(f"qr: {p0} is not a file")
+            if p0.suffix.lower() not in CODE_EXT:
+                sys.exit(f"qr: refused: {p0.name} is not a code file (a code section comes from source code: {', '.join(sorted(CODE_EXT))[:120]} ...); notes, drafts and other files are not a reference source")
+            if p0.stat().st_size > CODE_MAX_BYTES:
+                sys.exit(f"qr: refused: {p0.name} is larger than {CODE_MAX_BYTES} bytes")
+            if _inside(p0, HERE):
+                sys.exit("qr: refused: code inside the folder of the system of references is not a code section")
+            name = code_doc_name(p0)
+            CODE_MODE = True
+            old = refs()
+            known = old.execute("SELECT name, sha256 FROM document WHERE path=?", (str(p0),)).fetchone(); old.close()
+            if known and known[0] != name:
+                sys.exit(f"qr: {p0.name} is registered as {known[0]} but the file has changed since (now {name}); sections of the old version can no longer be read. Retire them (`qr extract rm`) and register the new version under another path, or restore the file.")
+            if not known:
+                sys.argv = base + ["doc", "add", name, str(p0), "--origin", "code section", "--as", a.who or ""]
+                main()
+            sys.argv = base + ["extract", "add", name] + sum((["--lines", x] for x in a.lines), []) + ["--note", a.note, "--as", a.who or ""]
+            main()
+            return
+        CODE_MODE = True
+        sys.argv = argv
+        main()
+        return
+
+    if a.cmd == "trash":
+        if a.action == "list":
+            trash_list(max(1, min(a.limit or 20, 1000))); return
+        if not a.ref:
+            sys.exit("qr: trash restore needs DOC~UUID; trash import needs the path of a backup refs.sqlite")
+        trash_restore(a.ref, a.who) if a.action == "restore" else trash_import(a.ref, a.who)
+        return
+    if a.cmd == "strict":
+        mark = HERE / "STRICT"
+        if a.action == "status":
+            print("strict" if mark.exists() else "not strict"); return
+        if a.action == "on":
+            mark.write_text(now() + "\n"); print("strict mode on: doc add, doc repath and --lines are refused"); return
+        try:
+            tty = open("/dev/tty", "r+")
+            tty.write("type STRICT-OFF to turn strict mode off: "); tty.flush(); word = tty.readline().strip()
+        except OSError:
+            sys.exit("qr: refused: turning strict mode off needs a terminal")
+        if word != "STRICT-OFF":
+            sys.exit("qr: refused: the typed word did not match")
+        mark.unlink(missing_ok=True); print("strict mode off"); return
+
+    if a.cmd == "doc":
+        if a.action in ("add", "repath") and strict_on():
+            sys.exit("qr: refused: strict mode: no document is registered from a file (a reference comes only from a web or notebooklm source)")
+        if a.action == "list":
+            needle, field, limit, page = list_window(a, None)
+            db = refs()
+            docs = db.execute("SELECT name, path, sha256, bytes, origin FROM document ORDER BY name").fetchall()
+            where = {"name": lambda r: [r[0]], "path": lambda r: [r[1]], "origin": lambda r: [r[4] or ""], "any": lambda r: [r[0], r[1], r[4] or ""]}[field]
+            docs, foot = apply_window(docs, where, needle, limit, page)
+            for n, path, h, b, o in docs:   # the state is worked out only for the documents shown (it hashes the file)
+                state = "ok" if Path(path).exists() and sha(path) == h else "MISSING/CHANGED"
+                print(f"{n}\t{state}\t{b} bytes\t{h[:12]}\t{path}\t{o or ''}")
+            if foot:
+                print(foot)
+            return
+        if a.search is not None or a.field is not None or a.limit is not None or a.page_num is not None:
+            sys.exit("qr: --search, --field, --limit and --page-num belong to `qr doc list`")
+        db = refs(write=True); coordinator(db, a.who)
+        p = Path(a.path).expanduser().resolve()
+        if not p.is_file():
+            REFS.chmod(0o444); sys.exit(f"qr: {p} is not a file")
+        if _inside(p, HERE):
+            REFS.chmod(0o444); sys.exit("qr: originals live where the user keeps them, never inside the folder of the system of references")
+        if a.action == "add":
+            if db.execute("SELECT 1 FROM document WHERE name=? OR path=?", (a.name, str(p))).fetchone():
+                REFS.chmod(0o444); sys.exit(f"qr: {a.name} or {p} is already registered")
+            db.execute("INSERT INTO document(name, path, sha256, bytes, origin, registered_by, registered_at) VALUES(?,?,?,?,?,?,?)",
+                       (a.name, str(p), sha(p), p.stat().st_size, a.origin, a.who, now()))
+        else:
+            r = doc_row(db, a.name)
+            if sha(p) != r[3]:
+                REFS.chmod(0o444); sys.exit("qr: the file at the new path is not the same document (sha256 differs)")
+            db.execute("UPDATE document SET path=? WHERE id=?", (str(p), r[0]))
+        close_write(db)
+        print(f"# document {a.name} -> {p}")
+        return
+
+    if a.cmd == "var":
+        if a.action == "list":
+            db = refs()
+            q = "SELECT v.name, v.value, COALESCE(d.name,'(global)') FROM variable v LEFT JOIN document d ON d.id=v.document_id"
+            rows = db.execute(q + (" WHERE d.name=?" if a.doc else "") + " ORDER BY 3,1", ((a.doc,) if a.doc else ())).fetchall()
+            for n, v, d in rows:
+                print(f"{d}\t{n}={v}")
+            return
+        db = refs(write=True); coordinator(db, a.who)
+        did = doc_row(db, a.doc)[0] if a.doc else None
+        if did is None:
+            db.execute("DELETE FROM variable WHERE document_id IS NULL AND name=?", (a.name,))
+        else:
+            db.execute("DELETE FROM variable WHERE document_id=? AND name=?", (did, a.name))
+        db.execute("INSERT INTO variable(document_id, name, value, set_by, set_at) VALUES(?,?,?,?,?)", (did, a.name, a.value, a.who, now()))
+        close_write(db)
+        print(f"# {a.name} set" + (f" for {a.doc}" if a.doc else " (global)"))
+        return
+
+    if a.cmd == "extract":
+        if a.action == "list":
+            needle, field, limit, page = list_window(a, None)
+            db = refs(); r = doc_row(db, a.doc)
+            exs = db.execute("SELECT uuid, parent_uuid, bash, fingerprint, chars, note, created_by FROM extraction WHERE document_id=? ORDER BY id", (r[0],)).fetchall()
+            where = {"note": lambda e: [e[5] or ""], "bash": lambda e: [e[2]], "uuid": lambda e: [e[0]], "author": lambda e: [e[6] or ""], "any": lambda e: [e[0], e[5] or "", e[2], e[6] or ""]}[field]
+            exs, foot = apply_window(exs, where, needle, limit, page)
+            for u, par, b, fp, c, note, by in exs:
+                print(f"{a.doc}~{u}\t{c} chars\t{note}\t[{by}]\t{b[:70]}")
+            if foot:
+                print(foot)
+            return
+        if a.search is not None or a.field is not None or a.limit is not None or a.page_num is not None:
+            sys.exit("qr: --search, --field, --limit and --page-num belong to `qr extract list`")
+        if a.action == "status":
+            if not a.uuid:
+                sys.exit("qr: extract status needs --uuid")
+            db = refs(); r = doc_row(db, a.doc); ex = find_ex(db, r[0], a.uuid)
+            try:   # a system made before exact-text registration has no such table until its first write: its extractions are all legacy
+                has_text = db.execute("SELECT 1 FROM extraction_text t JOIN extraction e ON e.id=t.extraction_id WHERE e.document_id=? AND e.uuid=?", (r[0], ex[0])).fetchone()
+            except sqlite3.OperationalError:
+                has_text = None
+            try:
+                has_lines = db.execute("SELECT 1 FROM extraction_trace t JOIN extraction e ON e.id=t.extraction_id WHERE e.document_id=? AND e.uuid=?", (r[0], ex[0])).fetchone()
+            except sqlite3.OperationalError:
+                has_lines = None
+            print(f"{'exact' if has_text else 'lines' if has_lines else 'legacy'} {a.doc}~{ex[0]}")
+            return
+        if a.action == "rm":
+            if not a.uuid:
+                sys.exit("qr: extract rm needs --uuid")
+            db = refs(write=True); coordinator(db, a.who)
+            r = doc_row(db, a.doc); ex = find_ex(db, r[0], a.uuid)
+            trash_keep(db, r, ex[0], a.who)   # nothing is lost: the row, its text and its line ranges go to the trashbin first (`qr trash list`, `qr trash restore`)
+            db.execute("DELETE FROM extraction_trace WHERE extraction_id IN (SELECT id FROM extraction WHERE document_id=? AND uuid=?)", (r[0], ex[0]))
+            db.execute("DELETE FROM extraction_text WHERE extraction_id IN (SELECT id FROM extraction WHERE document_id=? AND uuid=?)", (r[0], ex[0]))
+            db.execute("DELETE FROM extraction WHERE document_id=? AND uuid=?", (r[0], ex[0])); close_write(db)
+            idx_forget_ref(a.doc, ex[0])
+            print(f"# removed {a.doc}~{ex[0]} (derived documents citing it now fail `qr check`)")
+            return
+        if strict_on() and (a.lines or a.doc not in SOURCE_KINDS):
+            sys.exit("qr: refused: strict mode: an extraction is `<notebooklm|web|arxiv> ADDRESS --text ...` only; line traces and file documents are refused")
+        if bool(a.text) == bool(a.lines):
+            sys.exit("qr: extract add needs exactly one of --text 'the exact words' or --lines S-E=comment (a Bash command is no longer accepted)")
+        if a.doc in SOURCE_KINDS:
+            require_kind_allowed(a.doc)
+        db = refs(write=True); coordinator(db, a.who)
+        r = resolve_doc(db, a.doc, a.address)
+        a.doc = r[1]
+        traces = []
+        exact = None
+        if a.lines:   # a line-trace extraction: ranges of the document, which need not touch each other
+            total = len(Path(check_doc(r)).read_bytes().splitlines())
+            for i, spec in enumerate(a.lines, 1):
+                rng, _, comment = spec.partition("=")
+                m = re.fullmatch(r"\s*(\d+)-(\d+)\s*", rng)
+                if not m or int(m.group(1)) < 1 or int(m.group(2)) < int(m.group(1)):
+                    REFS.chmod(0o444); sys.exit(f"qr: --lines {spec!r} is not START-END with 1 <= START <= END")
+                if int(m.group(2)) > total:
+                    REFS.chmod(0o444); sys.exit(f"qr: {a.doc} has {total} lines; --lines {spec!r} ends beyond it")
+                if not comment.strip():
+                    REFS.chmod(0o444); sys.exit(f"qr: --lines {spec!r} needs a comment: START-END=what this sub-section does")
+                traces.append((i, int(m.group(1)), int(m.group(2)), comment.strip()))
+            a.bash = "; ".join(f"printf '@@ lines %s-%s @@\\n' {s0} {e0}; sed -n '{s0},{e0}p' \"$SRC\"" for _, s0, e0, _ in traces)
+            for _n, s0, e0, _c in traces:   # no overlap: two extractions of one document never share a line
+                try: hit = db.execute("SELECT e.uuid FROM extraction_trace t JOIN extraction e ON e.id=t.extraction_id WHERE e.document_id=? AND t.start_line<=? AND t.end_line>=?", (r[0], e0, s0)).fetchone()
+                except sqlite3.OperationalError: hit = None
+                if hit:
+                    REFS.chmod(0o444); sys.exit(f"qr: refused: lines {s0}-{e0} share lines with {a.doc}~{hit[0]}; extractions of one document never overlap")
+        else:   # exact text: the command is found by qr, never written by the caller
+            exact = ws(a.text)
+            if not exact:
+                REFS.chmod(0o444); sys.exit("qr: --text is empty")
+            krow = db.execute("SELECT kind FROM source_meta WHERE document_id=?", (r[0],)).fetchone()
+            human = bool(krow) and krow[0] in HUMAN_KINDS
+            whole = Path(check_doc(r)).read_text(encoding="utf-8", errors="replace")
+            web = bool(krow) and krow[0] in WEB_KINDS   # a web reference is easy to enter ([...] anchors, whole sentences) and strict in what it holds (no page navigation)
+            if ANCHOR in a.text:
+                if not web:
+                    REFS.chmod(0o444); sys.exit(f"qr: refused: {ANCHOR} anchors are for web and arxiv sources; give the exact words of the passage")
+                span, why = anchored(whole, a.text)
+                if why:
+                    REFS.chmod(0o444); sys.exit(f"qr: refused: {why}")
+            else:
+                n, span = locate_at(whole, exact)   # found ignoring what nobody can see or type (canon); the source's own words at that place are registered
+                if n < 1 or (n != 1 and not human):
+                    REFS.chmod(0o444); sys.exit(f"qr: refused: those words occur {n} time(s) in {a.doc}; an extraction must occur exactly once (give {'the exact words as the source has them' if n == 0 else 'a longer passage that is unique'})" + (f". Where they part: {where_they_part(whole, exact)}" if n == 0 else ""))
+            if web:
+                span = snap_sentences(whole, *span)
+                bad = padding(whole[span[0]:span[1]])
+                if bad:
+                    REFS.chmod(0o444); sys.exit(f"qr: refused: the passage runs into {bad}. A web reference holds the page's own prose: take paragraphs of the article itself (to span two neighbouring paragraphs, give their first words {ANCHOR} their last words).")
+            exact = ws(whole[span[0]:span[1]])
+            dup = None if human else db.execute("SELECT e.uuid FROM extraction_text t JOIN extraction e ON e.id=t.extraction_id WHERE e.document_id=? AND t.text=?", (r[0], exact)).fetchone()
+            if dup:
+                REFS.chmod(0o444); sys.exit(f"qr: refused: this passage is already {a.doc}~{dup[0]}; each extraction is unique")
+            flat = ws(Path(check_doc(r)).read_text(encoding="utf-8", errors="replace"))   # no overlap: two extractions of one document never share any text
+            at = flat.find(exact)
+            for ou, ot in db.execute("SELECT e.uuid, t.text FROM extraction_text t JOIN extraction e ON e.id=t.extraction_id WHERE e.document_id=?", (r[0],)).fetchall():
+                o0 = flat.find(ot) if (ot != exact and at >= 0) else -1   # the identical passage is the duplicate rule above
+                if o0 >= 0 and at < o0 + len(ot) and o0 < at + len(exact):
+                    REFS.chmod(0o444); sys.exit(f"qr: refused: this passage shares text with {a.doc}~{ou}; extractions of one document never overlap. Take a passage that starts after it ends or ends before it starts.")
+            import shlex
+            a.bash = found_command(exact) + (" | head -n 1" if human else "")   # flattened with ws()'s own rule, so the command prints what locate() found (tr knew ASCII spaces only)
+        if exact is None:
+            lint(db, r, a.bash)   # a command qr found itself needs no lint (the words may look like a path or a variable)
+        out = run(db, r, a.bash)
+        if exact is not None and ws(out.decode("utf-8", errors="replace")) != exact:   # registration re-reads itself: the command qr found must print exactly the words given
+            REFS.chmod(0o444); sys.exit("qr: refused: the passage found by those words does not read back identically (unusual whitespace or characters); use a shorter plain passage")
+        if not out.strip():
+            REFS.chmod(0o444); sys.exit("qr: the command printed nothing; an extraction must print the passage")
+        words = len(ws(out.decode(errors="replace")).split())
+        mk = db.execute("SELECT kind FROM source_meta WHERE document_id=?", (r[0],)).fetchone() if exact is not None else None
+        floor = MIN_EXTRACT_WORDS.get(mk[0], 0) if mk else 0
+        if mk and mk[0] in WEB_KINDS and len(ws(whole).split()) <= floor: floor = 0   # min(100, page): a page of 100 words or fewer accepts any extraction
+        if mk and not NO_MINIMUMS and words < floor:
+            REFS.chmod(0o444); sys.exit(f"qr: refused: the passage has {words} words; an extraction of a {mk[0]} source is at least {floor} words so it carries its context. Take the whole sentence run or paragraph the claim rests on." + (f" For a web source you may give its first words {ANCHOR} its last words, and qr takes the page's text between them." if mk[0] in WEB_KINDS else ""))
+        if words > MAX_EXTRACT_WORDS:
+            REFS.chmod(0o444); sys.exit(f"qr: refused: the passage has {words} words; an extraction is at most {MAX_EXTRACT_WORDS} words. Take the sentence or paragraph the claim rests on, not a whole section.")
+        u = (a.uuid or str(uuidlib.uuid4())).lower()
+        if db.execute("SELECT 1 FROM extraction WHERE document_id=? AND uuid=?", (r[0], u)).fetchone():
+            REFS.chmod(0o444); sys.exit(f"qr: UUID {u} already exists in {a.doc} (UUIDs are unique within a document)")
+        idx_claim_ref(a.doc, u)   # and not in another system either: a reference must name ONE system
+        db.execute("INSERT INTO extraction(document_id, uuid, parent_uuid, bash, fingerprint, chars, note, created_by, created_at) "
+                   "VALUES(?,?,?,?,?,?,?,?,?)", (r[0], u, None, a.bash, hashlib.sha256(out).hexdigest(), len(out), a.note, a.who, now()))
+        eid = db.execute("SELECT id FROM extraction WHERE document_id=? AND uuid=?", (r[0], u)).fetchone()[0]
+        for i, s0, e0, comment in traces:
+            db.execute("INSERT INTO extraction_trace(extraction_id, ordinal, start_line, end_line, comment) VALUES(?,?,?,?,?)", (eid, i, s0, e0, comment))
+        if exact is not None:
+            db.execute("INSERT INTO extraction_text(extraction_id, text) VALUES(?,?)", (eid, exact))
+        close_write(db)
+        idx_note_ref(a.doc, u)
+        txt = out.decode(errors="replace")
+        print(f"{a.doc}~{u}\t{len(out)} chars" + f"\n{txt[:300]}" + ("…" if len(txt) > 300 else ""))
+        return
+
+    if a.cmd == "traces":
+        name, ref_uuid = parse_ref(a.ref)
+        db = refs(); r = doc_row(db, name); ex = find_ex(db, r[0], ref_uuid)
+        rows = db.execute("SELECT t.start_line, t.end_line, t.comment FROM extraction_trace t JOIN extraction e ON e.id = t.extraction_id "
+                          "WHERE e.document_id=? AND e.uuid=? ORDER BY t.ordinal", (r[0], ex[0])).fetchall() if db.execute(
+            "SELECT 1 FROM sqlite_master WHERE name='extraction_trace'").fetchone() else []
+        print(json.dumps([{"start": x, "end": y, "comment": c} for x, y, c in rows]))
+        return
+
+    if a.cmd in ("read", "verify"):
+        name, ref_uuid = parse_ref(a.ref)
+        db = refs(); r = doc_row(db, name); ex = find_ex(db, r[0], ref_uuid)
+        txt = text_of(db, r, ex)
+        if a.cmd == "verify":
+            ok = ws(a.quote) in ws(txt)
+            observe(peer, "verify", ok, (name, ex[0]))
+            print(f"ok {name}~{ex[0]}" if ok else f"qr: the words are not in {name}~{ex[0]}")
+            sys.exit(0 if ok else 1)
+        rdb = reads()
+        print(f"# {name}~{ex[0]} ({ex[4]} chars){'  ' + ex[5] if ex[5] else ''}\n{txt}")
+        rdb.execute("INSERT INTO read_log(reader_hash, document, uuid, ok, at) VALUES(?,?,?,1,?)", (None, name, ex[0], now()))
+        rdb.commit()
+        observe(peer, "read", True, (name, ex[0]))
+        return
+
+    if a.cmd == "check":
+        db = refs(); good = bad = unpinned = 0
+        lines = Path(a.file).read_text(encoding="utf-8").splitlines()
+        sep = re.compile(r"^\s*\|[-:| ]+\|\s*$")
+        # Not claims: a table's header row (the row above its |---| line), and every line under a heading that declares
+        # its section is not evidence (open questions, proposals, not covered, unverified, silent on).
+        exempt_heading = re.compile(r"(?i)^#{1,6} .*(question|proposal|not evidence|not covered|unverified|silent on|out of scope)")
+        exempt, in_exempt = set(), False
+        for i, line in enumerate(lines):
+            if re.match(r"^#{1,6} ", line):
+                in_exempt = bool(exempt_heading.match(line))
+            if in_exempt or (i + 1 < len(lines) and sep.match(lines[i + 1])):
+                exempt.add(i + 1)
+        for ln, line in enumerate(lines, 1):
+            cites = CITE.findall(line)
+            for name, ref_uuid, quote in cites:
+                r = db.execute("SELECT id, name, path, sha256 FROM document WHERE name=?", (name,)).fetchone()
+                try:
+                    if not r:
+                        raise SystemExit(f"no document {name}")
+                    ex = find_ex(db, r[0], ref_uuid)
+                    txt = text_of(db, r, ex)
+                    if quote and ws(quote) not in ws(txt):
+                        raise SystemExit(f"the quoted words are not in {name}~{ex[0]}")
+                    good += 1
+                except SystemExit as e:
+                    bad += 1
+                    print(f"{a.file}:{ln}: {e}")
+            if a.strict and not cites and ln not in exempt and CLAIM.match(line) and not re.search(r"(?i)silent on|ruling|decision|our choice|^\s*\|[-| ]+\|\s*$", line):
+                unpinned += 1
+                print(f"{a.file}:{ln}: UNCITED: {line.strip()[:110]}")
+        print(f"# {good} citations verified, {bad} failed" + (f", {unpinned} claim lines cite nothing" if a.strict else ""))
+        sys.exit(1 if bad else 0)
+
+    if a.cmd == "audit":
+        db = refs(); problems = 0
+        docs = db.execute("SELECT id, name, path, sha256 FROM document").fetchall()
+        for r in docs:
+            p = Path(r[2])
+            if not p.exists() or sha(p) != r[3]:
+                print(f"DOCUMENT {'MISSING' if not p.exists() else 'CORRUPTED'}: {r[1]} ({r[2]})"); problems += 1
+                continue
+            for ex in db.execute("SELECT uuid, parent_uuid, bash, fingerprint, chars, note FROM extraction WHERE document_id=?", (r[0],)).fetchall():
+                env = env_for(db, r[0], p)
+                with tempfile.TemporaryDirectory() as tmp:
+                    out = subprocess.run(["bash", "--noprofile", "--norc", "-c", ex[2]], cwd=tmp, env=env, capture_output=True, timeout=60).stdout
+                if hashlib.sha256(out).hexdigest() != ex[3]:
+                    print(f"EXTRACTION CHANGED: {r[1]}~{ex[0]}"); problems += 1
+                nw = len(ws(out.decode(errors="replace")).split())
+                if nw > MAX_EXTRACT_WORDS:
+                    print(f"NOTE: {r[1]}~{ex[0]} has {nw} words; the cap is {MAX_EXTRACT_WORDS} (retire it, or extract a shorter passage)")
+                if ex[1]:
+                    print(f"NOTE: {r[1]}~{ex[0]} lies inside {r[1]}~{ex[1]}: two extractions never overlap (retire one of them)")
+        n = db.execute("SELECT count(*) FROM extraction").fetchone()[0]
+        print(f"# audit: {len(docs)} documents, {n} extractions, {problems} problems")
+        sys.exit(1 if problems else 0)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+        sys.stdout.flush()
+    except BrokenPipeError:   # the reader (head, a closed terminal) went away: end quietly, as every Unix filter does
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except OSError:
+            pass
+        sys.exit(0)
