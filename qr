@@ -1383,7 +1383,9 @@ def main():
     if a.cmd == "init":
         if (HERE / "qr").exists():
             sys.exit(f"qr: {HERE} holds a copy of qr; a system folder holds data only. Remove it: every system runs the one qr, {ONE_QR}")
-        HERE.mkdir(exist_ok=True)   # a new system is a new (or empty) folder; its parent must exist
+        if not HERE.parent.is_dir():
+            sys.exit(f"qr: the parent folder {HERE.parent} does not exist; create it first (a new system is a new or empty folder inside an existing one)")
+        HERE.mkdir(exist_ok=True)
         if REFS.exists():
             sys.exit("qr: refs.sqlite exists already")
         db = sqlite3.connect(REFS)

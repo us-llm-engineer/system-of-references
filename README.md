@@ -16,6 +16,7 @@
 Requirements: Python 3 and `bash`. Nothing to install: copy `qr` anywhere on your `PATH`.
 
 ```bash
+mkdir -p $HOME/refs
 export QR_SYSTEM=$HOME/refs/my-system        # the data folder of one system (it never holds a copy of qr)
 qr init --coordinators me                    # create refs.sqlite and reads.sqlite
 qr doc add paper ~/papers/paper.txt --as me  # register an original in place
@@ -48,6 +49,64 @@ How a passage is registered:
 2. **Line trace.** `--lines S-E=comment`, repeatable: one extraction with several ranges, each with its own comment. Ranges of one document never overlap.
 3. **Sources fetched by `qr` itself.** A web source must be an `https` address on the allowlist, must not resolve to a private address, and redirects are re-checked. No caller-supplied file is accepted as a source. The text is kept as a hashed snapshot and is read-only.
 
+## A worked example
+
+One system, one document, one extraction, one read, one citation check and one corrupted document (real output; the UUID is shortened):
+
+```console
+$ qr init --coordinators me
+# initialised refs.sqlite (coordinators: me) and reads.sqlite
+$ qr doc add paper ~/papers/paper.txt --as me
+# document paper -> /home/me/papers/paper.txt
+$ qr extract add paper --text "A damping factor of 0.85 is the usual choice." --note "the usual damping factor" --as me
+paper~196d4b00-...	46 chars
+A damping factor of 0.85 is the usual choice.
+$ qr read paper~196d4b00-...
+# paper~196d4b00-... (46 chars)  the usual damping factor
+A damping factor of 0.85 is the usual choice.
+$ qr verify paper~196d4b00-... "0.85"
+ok paper~196d4b00-...
+$ qr check brief.md --strict          # brief.md: The usual damping factor is 0.85. `paper~196d4b00-...` "0.85"
+# 1 citations verified, 0 failed, 0 claim lines cite nothing
+$ qr audit
+# audit: 1 documents, 1 extractions, 0 problems
+$ echo "one more line" >> ~/papers/paper.txt
+$ qr read paper~196d4b00-...
+qr: DOCUMENT CORRUPTED: paper at /home/me/papers/paper.txt has sha256 2bf8835411da, registered b405548f278d; no extraction of it can be trusted
+```
+
+## How a read works
+
+```mermaid
+flowchart LR
+  R[reader] -->|qr read DOC~UUID| Q[qr]
+  Q -->|1. path and sha256| DB[(refs.sqlite)]
+  Q -->|2. hash the document| D[original document, in place]
+  Q -->|3. run the extraction command| D
+  Q -->|4. fingerprint of the output| DB
+  Q -->|5. log the read| RD[(reads.sqlite)]
+  Q -->|the passage| R
+```
+
+A read fails loudly at step 2 (the document moved or changed) or step 4 (the passage no longer prints the same words). Nothing extracted is ever stored, so there is no second copy to drift.
+
+## The MCP server
+
+[`mcp/`](mcp/) is an MCP server over stdio in front of `qr`: one tool per command (29 in all), a registry of the systems an agent works with, `DOC~UUID` routing through the global index, and a log of who read what. Its README has the tool table, the settings and the configuration to paste.
+
+```bash
+cd mcp && npm ci && npm run build && npm test
+```
+
+## Layout
+
+| Path | What |
+|---|---|
+| `qr` | the whole engine: one Python file |
+| `tests/test_qr.py` | the command-line tests (pytest) |
+| `mcp/` | the MCP server (TypeScript): `src/`, its tests, its README |
+| `LICENSE` | MIT |
+
 ## Files of a system
 
 | File | What |
@@ -73,10 +132,11 @@ If `human.pub` and a signed `human-state.json` exist in the home folder, the all
 ## Tests
 
 ```bash
-python3 -m pytest -q tests
+python3 -m pytest -q tests          # the qr script
+cd mcp && npm ci && npm test        # the MCP server, against the real qr script
 ```
 
-The tests run the real command line against throwaway system folders: exact-text and line-trace extraction, refusal of duplicate or overlapping passages, a changed document, coordinator rules, read-only database mode, the trashbin, citation checking, the allowlist, and the global index. No network is used.
+The tests of `qr` run the real command line against throwaway system folders: exact-text and line-trace extraction, refusal of duplicate or overlapping passages, a changed document, coordinator rules, read-only database mode, the trashbin, citation checking, the allowlist, and the global index. No network is used.
 
 ## Limitations
 
@@ -85,3 +145,5 @@ The tests run the real command line against throwaway system folders: exact-text
 - Fetching a web page needs network access; pages that block simple fetches cannot be registered (a caller may hand in captured text through the `--from-stdin` fallback only when its own tooling sets `QR_MCP_HANDOFF=1`).
 - The remote-agent mode (a thin client that forwards read commands to a local broker) expects the broker described in the `claude-in-gcp` repository.
 - Sources derived from Claude Code session transcripts are not part of this edition.
+- `qr init` needs the parent of the system folder to exist; it names the folder when it does not.
+- The MCP server runs `qr` as a child process and trusts the session file of the Claude Code process above it for attribution. That is attribution against mistakes, not authentication: a process of the same user can name any session.
