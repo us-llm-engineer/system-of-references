@@ -131,6 +131,7 @@ export const SPECS: Spec[] = [
       return ["code", "add", "--file", a.code_file_path, ...a.ranges.flatMap((r: any) => ["--lines", `${r.start}-${r.end}=${r.comment}`]), ...(a.note ? ["--note", a.note] : [])];
     } },
   { name: "qr_code_repath", description: "qr code repath: the same code file moved unchanged (its hash must match). Coordinator only.", shape: { ...SYSTEM, name: z.string().min(1), new_path: z.string().min(1) }, write: true, route: "system", args: (a) => ["code", "repath", a.name, a.new_path] },
+  { name: "qr_doc_rename", description: "qr doc rename OLD NEW: rename a registered document (a web, arXiv or notebook source, or a code file). NEW is converted exactly like a source name: every run of whitespace (spaces, tabs, newlines) becomes ONE '-', for example 'Image Matching  Across' becomes 'Image-Matching-Across'; the reply says when it converted the name. The extractions keep their UUIDs and their references change from OLD~UUID to NEW~UUID, so cite the new form from now on. Nothing is renamed when NEW already exists, OLD is unknown or NEW is empty. Coordinator only.", shape: { ...SYSTEM, old: z.string().min(1), new_name: z.string().min(1) }, write: true, route: "system", args: (a) => ["doc", "rename", a.old, a.new_name] },
   { name: "list_recent_trashbin_logs", description: "The recent removals of a system of references: every extraction retired with qr_extract_rm is kept in a trashbin (its row, exact text and line ranges). Shows when, who, DOC~UUID, size, whether it was restored, and a preview. limit defaults to 20.", shape: { ...SYSTEM, limit: z.number().int().min(1).max(1000).optional() }, write: false, route: "system", args: (a) => ["trash", "list", ...(a.limit ? ["--limit", String(a.limit)] : [])] },
   { name: "restore_from_trashbin", description: "Bring a removed extraction back from the trashbin by DOC~UUID (the UUID may be cut to 8 characters). Its document must still be registered. It reads again only while the document is unchanged and its fingerprint still matches. Coordinator only.", shape: { ...SYSTEM, ref: z.string().min(3).max(300).describe("DOC~UUID of a removed extraction (see list_recent_trashbin_logs)") }, write: true, route: "system", args: (a) => ["trash", "restore", a.ref] },
   { name: "qr_var_list", description: "qr var list: the catalog variables, global or for one document.", shape: { ...SYSTEM, doc: z.string().optional() }, write: false, route: "system", args: (a) => ["var", "list", ...(a.doc ? ["--doc", a.doc] : [])] },
@@ -172,6 +173,13 @@ export const SPECS: Spec[] = [
       }
     } },
 ];
+// Document names never hold whitespace: qr converts every run of spaces, tabs and newlines in a name to ONE "-" (source add --name, doc rename NEW) and says so in its reply.
+// The tool says it too, so an agent reads the rule before it names a source and cites the extractions with the name the reply shows.
+const NAME_RULE = " NAME RULE: `name` is the document's name. Every run of whitespace in it (spaces, tabs, newlines) is converted to ONE '-' (for example 'Image Matching  Across' is stored as 'Image-Matching-Across'), so DOC~UUID is one word; the reply says when it converted the name. Give a short name yourself and cite the extractions with the name the reply shows.";
+for (const sp of SPECS) if (sp.name === "qr_source_add") sp.description += NAME_RULE;
+// An arXiv paper whose HTML page is an empty shell is read from its PDF, converted to text, by qr itself: the tool says so, so an agent never looks for a /pdf/ address.
+const ARXIV_RULE = " ARXIV RULE: register a paper only as https://arxiv.org/html/<id>. If that page is an empty shell (title Untitled Document, no sections, no references and only a few thousand characters, for example a paper typeset from its own PDF pages), qr reads the paper's PDF instead and keeps its text, converted to plain text, as the snapshot; the first line of the snapshot and qr's reply say so. Keep the same /html/ address: /pdf/ and /abs/ addresses are refused, and a page that looks like a paper is never replaced. Extract from the converted text as from any source.";
+for (const sp of SPECS) if (sp.name === "qr_source_add" || sp.name === "qr_extract_add") sp.description += ARXIV_RULE;
 
 function anyFolder(reg: Registry): FolderRow {
   const f = reg.known()[0];

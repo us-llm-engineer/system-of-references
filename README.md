@@ -35,7 +35,7 @@ Name the system with `--system DIR` or `QR_SYSTEM`. `qr -h` lists every command.
 | Group | Commands | Who |
 |---|---|---|
 | Create | `init`, `coordinator add\|rm\|list` | coordinators write; anyone lists |
-| Documents | `doc add\|repath\|list`, `var set\|list` | writers; readers list |
+| Documents | `doc add\|repath\|rename\|list`, `var set\|list` | writers; readers list |
 | Sources | `source add <web\|arxiv\|notebooklm> ADDRESS`, `source list` | writers |
 | Extractions | `extract add --text ...`, `extract add --lines S-E=comment`, `extract list\|rm\|status`, `traces` | writers add and remove; anyone lists and reads |
 | Code sections | `code add --file F --lines S-E=what it does` | writers |
@@ -48,6 +48,11 @@ How a passage is registered:
 1. **Exact text.** `qr extract add DOC --text "words"`: the words (whitespace, dash and quote variants, zero-width characters, wiki markers and TeX normalised on both sides) must occur **exactly once** in the source and must not be registered already. `qr` writes the command, runs it, and checks it prints exactly the passage. A web or arXiv passage may be given as `first words [...] last words`; it is widened to whole sentences and refused if it runs into page navigation. An extraction is at most 400 words (at least 100 for a web or arXiv page, 30 for a notebook answer, unless the page is shorter).
 2. **Line trace.** `--lines S-E=comment`, repeatable: one extraction with several ranges, each with its own comment. Ranges of one document never overlap.
 3. **Sources fetched by `qr` itself.** A web source must be an `https` address on the allowlist, must not resolve to a private address, and redirects are re-checked. No caller-supplied file is accepted as a source. The text is kept as a hashed snapshot and is read-only.
+
+Two rules about sources and names:
+
+- **A document name never holds whitespace.** Every run of spaces, tabs and newlines in a name (`source add --name`, `doc rename NEW`) becomes one `-`, and `qr` says so when it converted the name (`Image Matching  Across` is stored as `Image-Matching-Across`). A `DOC~UUID` is read as one word by the tools, so a space would lose the reference. `doc rename OLD NEW` renames a document: its extractions keep their UUIDs and their references follow the new name.
+- **An arXiv page that is an empty shell is read from its PDF.** Some papers are typeset by including their own PDF pages, and their HTML page renders as "Untitled Document" with no section and no reference. Register the same `https://arxiv.org/html/<id>` address: `qr` checks the page (a title, sections, references and enough text mean it is a paper), and only a suspect page makes it fetch `https://arxiv.org/pdf/<id>` from arxiv.org, convert the PDF to text, and keep that text as the snapshot, with a first line that says so. The PDF is used only when it holds far more text than the page. The conversion needs PyMuPDF or pypdf for the Python that runs `qr`; it runs in one fixed helper process (the script itself runs isolated, without user site packages). `/pdf/` and `/abs/` addresses stay refused.
 
 ## A worked example
 
@@ -136,7 +141,7 @@ python3 -m pytest -q tests          # the qr script
 cd mcp && npm ci && npm test        # the MCP server, against the real qr script
 ```
 
-The tests of `qr` run the real command line against throwaway system folders: exact-text and line-trace extraction, refusal of duplicate or overlapping passages, a changed document, coordinator rules, read-only database mode, the trashbin, citation checking, the allowlist, and the global index. No network is used.
+The tests of `qr` run the real command line against throwaway system folders: exact-text and line-trace extraction, refusal of duplicate or overlapping passages, a changed document, coordinator rules, read-only database mode, the trashbin, citation checking, the allowlist, the global index, document names and renaming, and the arXiv shell fallback (with the network stubbed and a PDF made in the test). No network is used.
 
 ## Limitations
 

@@ -16,7 +16,7 @@ const HAVE = fs.existsSync(QR) && spawnSync("python3", ["--version"]).status ===
 const SENTENCE = "A second sentence stands alone here.";
 const EXPECTED = [
   "register_folder", "unregister_folder", "list_folders", "read", "verify", "trace", "qr_init",
-  "qr_whoami", "qr_code_list", "qr_code_add", "qr_code_repath", "list_recent_trashbin_logs", "restore_from_trashbin", "qr_var_list", "qr_var_set",
+  "qr_whoami", "qr_code_list", "qr_code_add", "qr_code_repath", "qr_doc_rename", "list_recent_trashbin_logs", "restore_from_trashbin", "qr_var_list", "qr_var_set",
   "qr_source_list", "qr_source_add", "qr_extract_add", "qr_extract_rm", "qr_extract_status", "qr_extract_list", "qr_workhash_ensure",
   "qr_coordinator_list", "qr_coordinator_add", "qr_coordinator_rm", "qr_traces", "qr_check", "qr_audit", "qr_systems",
 ].sort();

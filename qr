@@ -27,6 +27,9 @@ Writers (coordinators; --as NAME is checked against the coordinator table):
   qr source list                                 the registered sources
   qr doc add NAME PATH [--origin TEXT] --as C    register an original where it is (code files for line traces); stores its sha256
   qr doc repath NAME NEWPATH --as C              the same document moved (its sha256 must be unchanged)
+  qr doc rename OLD NEW --as C                   rename a registered document (the extractions keep their UUIDs; their references change from OLD~UUID to NEW~UUID)
+  NAMES: a document name never holds whitespace. Every run of spaces, tabs or newlines in a name you give (`source add --name`, `doc rename NEW`) becomes ONE "-",
+         for example "Image Matching  Across" is stored as "Image-Matching-Across". qr says so when it converted the name.
   qr var set NAME VALUE [--doc NAME] --as C      a catalog variable for extraction commands (global, or per document)
   qr extract add <notebooklm|web|arxiv> ADDRESS --text "exact words" [--uuid UUID] [--note TEXT] --as C
   qr extract add DOC --text "exact words" ...    the same, naming the document
@@ -518,6 +521,98 @@ def code_doc_name(path):
     return f"code:{path.name}-{sha(path)[:8]}"
 
 
+# ---- arXiv HTML that is an empty shell: some papers' LaTeXML page holds almost nothing (a paper typeset by including its own PDF pages renders as "Untitled Document",
+# no section, no reference). qr then reads the paper's PDF instead and keeps ITS text as the snapshot. The agent registers the same address as always, https://arxiv.org/html/<id>.
+ARXIV_HTML_RE = re.compile(r"^https://arxiv\.org/html/([0-9]{4}\.[0-9]{4,5})(v[0-9]{1,2})?/?$")
+ARXIV_PDF_MAX = 40_000_000
+ARXIV_HOSTS = ("arxiv.org", "www.arxiv.org", "export.arxiv.org")
+
+
+def arxiv_html_defect(raw, html_chars):
+    """Why an arXiv HTML page is an empty shell, or None when it looks like a paper. HTML only, no network. A real paper's page has a title, sections and a reference list and is long;
+    the shell of a PDF-wrapped paper has none of them. Any ONE sign makes the page SUSPECT; the PDF decides (arxiv_pdf_text)."""
+    sections = raw.count("ltx_section") + raw.count("ltx_appendix")
+    refs = raw.count("ltx_bibitem")
+    title = re.search(r"(?is)<title>(.*?)</title>", raw)
+    title = " ".join((title.group(1) if title else "").split())
+    signs = []
+    if title in ("", "Untitled Document"): signs.append(f"title {title or '(none)'!r}")
+    if sections == 0 and refs == 0: signs.append("no section and no reference")
+    if html_chars < 5000: signs.append(f"only {html_chars} characters of text")
+    if "ltx_ERROR" in raw or "Conversion failed" in raw: signs.append("the converter reported an error")
+    return "; ".join(signs) or None
+
+
+def arxiv_fetch_pdf(paper_id):
+    """The PDF of one paper, from arxiv.org only (the page allowlist covers /html only; this one fixed address is the exception). Refuses anything but https arxiv hosts, also after a redirect."""
+    from urllib.parse import urlsplit
+    class _Hosts(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            u = urlsplit(newurl)
+            if u.scheme != "https" or u.hostname not in ARXIV_HOSTS: raise urllib.error.URLError(f"redirect to {newurl} refused")
+            return super().redirect_request(req, fp, code, msg, headers, newurl)
+    url = "https://arxiv.org/pdf/" + paper_id
+    refuse_private("arxiv.org")
+    req = urllib.request.Request(url, headers={"User-Agent": "system-of-references/1 (source snapshot)"})
+    with urllib.request.build_opener(_Hosts).open(req, timeout=60) as resp:
+        data = resp.read(ARXIV_PDF_MAX + 1)
+    if len(data) > ARXIV_PDF_MAX: raise ValueError("the PDF is larger than 40 MB")
+    return data
+
+
+# The script runs isolated (python3 -I: no user site folder, no current folder), so a PDF library the user installed with pip --user is not importable here. The conversion then runs in ONE fixed helper
+# process: a plain interpreter without the current folder (-P), reading the PDF from stdin and writing text to stdout. Nothing but those bytes goes in and nothing but that text comes out.
+PDF_HELPER = """
+import sys
+data = sys.stdin.buffer.read()
+try:
+    import fitz
+    with fitz.open(stream=data, filetype="pdf") as doc:
+        pages = [p.get_text() for p in doc]
+except ImportError:
+    try:
+        import io, pypdf
+        pages = [(p.extract_text() or "") for p in pypdf.PdfReader(io.BytesIO(data)).pages]
+    except ImportError:
+        sys.exit(3)
+sys.stdout.buffer.write("\\n\\n".join(p.strip() for p in pages if p.strip()).encode("utf-8"))
+"""
+
+
+def pdf_to_text(data):
+    """Plain text of a PDF, page by page, in reading order as the library gives it (PyMuPDF, else pypdf); words cut by a hyphen at a line end are joined."""
+    try:
+        r = subprocess.run([sys.executable, "-P", "-c", PDF_HELPER], input=data, capture_output=True, timeout=180, cwd="/")
+    except (OSError, subprocess.TimeoutExpired) as e:
+        sys.exit(f"qr: could not convert the PDF: the helper process failed: {e}")
+    if r.returncode == 3:
+        sys.exit("qr: could not convert the PDF: neither PyMuPDF (fitz) nor pypdf is installed for the python that runs qr (pip install --user pymupdf)")
+    if r.returncode != 0:
+        sys.exit("qr: could not convert the PDF: " + r.stderr.decode("utf-8", "replace").strip()[-300:])
+    text = r.stdout.decode("utf-8", "replace")
+    import unicodedata
+    return unicodedata.normalize("NFKC", re.sub(r"(\w)-\n(\w)", r"\1\2", text))   # NFKC: a ligature (fi, fl) becomes its letters, so the words an agent types match
+
+
+def arxiv_pdf_fallback(url, raw):
+    """For an arXiv HTML address whose page is a shell: the paper's PDF as text, with a first line saying so; None when the page is fine (or the PDF cannot do better)."""
+    m = ARXIV_HTML_RE.match(url or "")
+    if not m: return None
+    html_chars = len(html_to_text(raw))
+    why = arxiv_html_defect(raw, html_chars)
+    if not why: return None
+    try:
+        text = pdf_to_text(arxiv_fetch_pdf(m.group(1) + (m.group(2) or "")))
+    except SystemExit:
+        raise
+    except Exception as e:
+        print(f"qr: the HTML page of {url} looks like an empty shell ({why}), but its PDF could not be read ({e}); the HTML page is kept", file=sys.stderr)
+        return None
+    if len(text) < 3000 or html_chars >= 0.25 * len(text): return None   # the PDF must be a real paper AND hold far more than the page
+    print(f"qr: the HTML page of {url} is an empty shell ({why}; {html_chars} characters against {len(text)} in the PDF): the snapshot is the PDF converted to text", file=sys.stderr)
+    return f"[qr: the arXiv HTML page {url} is an empty shell ({why}); the text below is its PDF converted to text, page by page]\n\n" + text + "\n"
+
+
 def source_text(kind, address, from_stdin=False):
     """The text of a source, always obtained here: a web address on the allowlist, an arXiv paper, or a notebook turn fetched with the notebook CLI. The only text that is handed in is the
     browser fallback of a caller for an allowlisted address (--from-stdin with QR_MCP_HANDOFF=1)."""
@@ -535,6 +630,8 @@ def source_text(kind, address, from_stdin=False):
             raise
         except Exception as e:
             sys.exit(f"qr: could not fetch {url}: {e}")
+        pdf = arxiv_pdf_fallback(url, raw)
+        if pdf is not None: return pdf
     elif kind == "notebooklm":
         if from_stdin:
             sys.exit("qr: refused: a notebooklm source is fetched by qr itself; no text is accepted")
@@ -553,12 +650,19 @@ def source_text(kind, address, from_stdin=False):
                 raise
             except Exception as e:
                 sys.exit(f"qr: could not fetch {address}: {e}")
+            pdf = arxiv_pdf_fallback(address, raw)
+            if pdf is not None: return pdf
     if raw.lstrip().startswith(("{", "[")):
         try: return json_to_text(json.loads(raw))
         except ValueError: pass
     if re.search(r"(?is)<\s*(html|body|div|p)\b", raw[:20000]):
         return html_to_text(raw)
     return raw if raw.endswith("\n") else raw + "\n"
+
+
+def doc_name(raw):
+    """A document name never holds whitespace: every run of spaces, tabs and newlines becomes ONE "-" and the ends are trimmed. The tools read DOC~UUID as one word, so a name with a space lost the reference."""
+    return re.sub(r"\s+", "-", (raw or "").strip())
 
 
 def slug_of(address):
@@ -1314,7 +1418,7 @@ def main():
     s = ap.add_subparsers(dest="cmd", required=True)
     p = s.add_parser("init"); p.add_argument("--coordinators", required=True)
     p = s.add_parser("coordinator"); p.add_argument("action", choices=["add", "rm", "list"]); p.add_argument("name", nargs="?"); p.add_argument("--as", dest="who")
-    p = s.add_parser("doc"); p.add_argument("action", choices=["add", "repath", "list"]); p.add_argument("name", nargs="?")
+    p = s.add_parser("doc"); p.add_argument("action", choices=["add", "repath", "list", "rename"]); p.add_argument("name", nargs="?")
     p.add_argument("path", nargs="?"); p.add_argument("--origin", default=""); p.add_argument("--as", dest="who")
     p.add_argument("--search", help="list only: keep the documents whose text contains this (case-insensitive, literal)"); p.add_argument("--field", choices=["name", "path", "origin", "any"], help="list only: where to search (default any)")
     p.add_argument("--limit", type=int, help="list only: page size, 1 to 1000; adds a final '# page P of N (M matches)' line"); p.add_argument("--page-num", dest="page_num", type=int, help="list only: which page, from 1 (needs --limit)")
@@ -1442,7 +1546,7 @@ def main():
         sw = len(text.split())
         if not NO_MINIMUMS and sw < MIN_SOURCE_WORDS.get(a.kind, 0):
             REFS.chmod(0o444); sys.exit(f"qr: refused: this {a.kind} source has {sw} words; a {a.kind} source is at least {MIN_SOURCE_WORDS[a.kind]} words, because a shorter one is a stub and not a reference. Nothing was registered.")
-        name = a.name or f"{a.kind}:{slug_of(a.address)}"
+        name = doc_name(a.name) or f"{a.kind}:{slug_of(a.address)}"
         if db.execute("SELECT 1 FROM document WHERE name=?", (name,)).fetchone():
             REFS.chmod(0o444); sys.exit(f"qr: a document named {name} exists; pass --name")
         data = text.encode("utf-8"); h = hashlib.sha256(data).hexdigest()
@@ -1457,6 +1561,10 @@ def main():
         print(f"{name}\t{a.kind}\t{a.address}\t{len(data)} bytes\tsha256 {h[:12]}")
         first = next((ws(l) for l in text.splitlines() if l.strip()), "")   # show what was registered, so a wrong page (an error page, the wrong article) is seen at once
         print(f"# the source has {sw} words; its first line: {first[:100]!r}")
+        if a.name and name != a.name:
+            print(f"# the name {a.name!r} was converted to {name!r}: every run of whitespace in a document name becomes one '-'")
+        if text.startswith("[qr: the arXiv HTML page"):   # the reply says it too: the snapshot is converted PDF text
+            print("# the arXiv HTML page of this paper is an empty shell, so the snapshot is the paper's PDF converted to plain text (its first line says so). Extract from that text as from any source; keep citing the /html/ address.")
         return
 
     if a.cmd == "code":
@@ -1537,6 +1645,26 @@ def main():
             return
         if a.search is not None or a.field is not None or a.limit is not None or a.page_num is not None:
             sys.exit("qr: --search, --field, --limit and --page-num belong to `qr doc list`")
+        if a.action == "rename":   # OLD is a document name, NEW its new name (whitespace becomes "-", like a source name)
+            if not a.name or not a.path:
+                sys.exit("qr: doc rename needs OLD and NEW: qr doc rename OLD NEW --as C")
+            new = doc_name(a.path)
+            if not new:
+                sys.exit("qr: the new name is empty")
+            db = refs(write=True); coordinator(db, a.who)
+            r = doc_row(db, a.name)
+            if new == a.name:
+                REFS.chmod(0o444); sys.exit(f"qr: {a.name} already has that name")
+            if db.execute("SELECT 1 FROM document WHERE name=?", (new,)).fetchone():
+                REFS.chmod(0o444); sys.exit(f"qr: a document named {new} exists; nothing was renamed")
+            uuids = [u for (u,) in db.execute("SELECT uuid FROM extraction WHERE document_id=?", (r[0],)).fetchall()]
+            db.execute("UPDATE document SET name=? WHERE id=?", (new, r[0])); close_write(db)
+            for u in uuids:   # the global index names a reference by DOC~UUID: move each one to the new name
+                idx_forget_ref(a.name, u); idx_note_ref(new, u)
+            print(f"# document {a.name} renamed to {new} ({len(uuids)} extraction(s) keep their UUIDs; cite them as {new}~UUID from now on)")
+            if new != a.path:
+                print(f"# the name {a.path!r} was converted to {new!r}: every run of whitespace in a document name becomes one '-'")
+            return
         db = refs(write=True); coordinator(db, a.who)
         p = Path(a.path).expanduser().resolve()
         if not p.is_file():
